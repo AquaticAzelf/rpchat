@@ -1,8 +1,9 @@
 //! rpchat-server: axum HTTP server for rpchat-core (phase 3b + app features).
 //!
 //! Endpoints:
-//! - `GET /api/health` -> `{ok, model_path, ctx, backend, gpu_layers,
-//!   compiled_backend}` (`backend` is `"vulkan"` only when this binary was
+//! - `GET /api/health` -> `{ok, ready, model_path, ctx, backend, gpu_layers,
+//!   compiled_backend}` (`ready` is false until the startup warmup decode
+//!   finished - P2b; `backend` is `"vulkan"` only when this binary was
 //!   compiled with the `vulkan` feature AND `gpu_layers > 0` at runtime;
 //!   `compiled_backend` reports the compile-time choice alone).
 //! - `GET /api/characters` -> `{characters:[{id,name,persona,setting,first_message}]}`
@@ -91,7 +92,7 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -123,6 +124,9 @@ struct AppState {
     /// Serializes generation across all sessions (one decode at a time).
     gate: Arc<TokioMutex<()>>,
     id_counter: Arc<AtomicU64>,
+    /// Set once the startup warmup decode finished (P2b). `/api/health`
+    /// reports it; generation requests arriving earlier wait on `gate`.
+    ready: Arc<AtomicBool>,
 }
 
 fn lock_sessions<'a>(
@@ -1348,6 +1352,9 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
     let gpu_layers = state.engine.config().gpu_layers;
     Json(json!({
         "ok": true,
+        // P2b: false until the startup warmup decode finished; the first
+        // real turn is then guaranteed to hit a warm pipeline cache.
+        "ready": state.ready.load(Ordering::SeqCst),
         "model_path": state.model_path,
         "ctx": state.engine.config().n_ctx,
         // Alias the current frontend reads (it does not look at `ctx`).
@@ -1766,6 +1773,7 @@ async fn main() {
     // Session<'static> (see module docs).
     let engine: &'static Engine = Box::leak(Box::new(engine));
 
+    let ready = Arc::new(AtomicBool::new(false));
     let state = AppState {
         engine,
         model_path: model_path.display().to_string(),
@@ -1774,11 +1782,14 @@ async fn main() {
         data_dir: cfg.data_dir.clone(),
         gate: Arc::new(TokioMutex::new(())),
         id_counter: Arc::new(AtomicU64::new(0)),
+        ready: ready.clone(),
     };
+    // Captured before `state` moves into the router; used by the warmup task.
+    let warm_gate = state.gate.clone();
+    let warm_ready = state.ready.clone();
 
     let app = Router::new()
-        .route("/api/health", get(health))
-        .route("/api/characters", get(list_characters).post(upsert_character))
+        .route("/api/health", get(health))        .route("/api/characters", get(list_characters).post(upsert_character))
         .route("/api/characters/{id}", delete(delete_character))
         .route("/api/sessions", get(list_sessions))
         .route("/api/session", post(create_session).delete(delete_session_body))
@@ -1810,6 +1821,36 @@ async fn main() {
         frontend_dir.display(),
         cfg.data_dir.display()
     );
+
+    // P2b warmup: after the port is bound (so /api/health can answer
+    // ready:false) but before the first real request, run a tiny decode.
+    // It holds the generation gate, so any chat arriving in between waits
+    // instead of racing a second context through cold shader/pipeline
+    // compilation. `ready` flips only when the warmup finished.
+    tokio::spawn(async move {
+        let _gate = warm_gate.lock().await;
+        let joined = tokio::task::spawn_blocking(move || {
+            let sp = SamplerParams {
+                temperature: 0.0,
+                max_tokens: 8,
+                ..SamplerParams::default()
+            };
+            let t = std::time::Instant::now();
+            engine
+                .generate("Hello", 8, &sp)
+                .map(|(_, stats)| (stats.gen_tokens, t.elapsed().as_secs_f64()))
+        })
+        .await;
+        match joined {
+            Ok(Ok((n, secs))) => {
+                eprintln!("warmup: {n} tokens in {secs:.3}s (ready)")
+            }
+            Ok(Err(e)) => eprintln!("warning: warmup failed: {e} (ready anyway)"),
+            Err(e) => eprintln!("warning: warmup task failed: {e} (ready anyway)"),
+        }
+        warm_ready.store(true, Ordering::SeqCst);
+    });
+
     if let Err(e) = axum::serve(listener, app).await {
         eprintln!("error: serve: {e}");
         std::process::exit(1);
