@@ -37,6 +37,11 @@
 //!   suffix-fed when its tokenization differs from the sampled tokens.
 //! - [`Session::truncate`] / [`Session::load_history`] rebuild KV by
 //!   feed-only replay (render kept history, decode it, sample nothing).
+//! - KV persistence (E3): [`Session::save_kv_state`] writes the cached
+//!   prefix via `llama_state_seq_save_file`; [`Session::load_kv_state`]
+//!   restores it (replacing the cache), and [`Session::set_history`]
+//!   adopts a persisted history without replay so the next turn
+//!   prefix-verifies the restored tokens and rebuilds only on mismatch.
 
 use std::fmt;
 use std::num::NonZeroU32;
@@ -816,6 +821,17 @@ impl<'engine> Session<'engine> {
     /// This is how a persisted history is lazily restored into a fresh
     /// session. On error the cache is left cleared (messages kept).
     pub fn load_history(&mut self, history: &[ChatMsg]) -> Result<()> {
+        self.set_history(history);
+        self.rebuild_kv()
+    }
+
+    /// Replace the non-system history WITHOUT touching the KV cache (no
+    /// replay). System-role entries in `history` are ignored; the
+    /// session's stored system is kept. Intended for resume flows that
+    /// restore the matching KV right after ([`Self::load_kv_state`]); if
+    /// the cached tokens do not match the next rendering the next turn
+    /// rebuilds anyway, so this is always safe.
+    pub fn set_history(&mut self, history: &[ChatMsg]) {
         let mut msgs = Vec::with_capacity(history.len() + 1);
         if let Some(s) = &self.system {
             msgs.push(ChatMsg::system(s.clone()));
@@ -827,7 +843,76 @@ impl<'engine> Session<'engine> {
                 .cloned(),
         );
         self.messages = msgs;
-        self.rebuild_kv()
+    }
+
+    /// Tokens of the closed rendering of the current history (no
+    /// generation prompt). Empty history renders to an empty vec.
+    pub fn render_history_tokens(&self) -> Result<Vec<LlamaToken>> {
+        if self.messages.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rendered = self.engine.render_chat(&self.messages, false)?;
+        Ok(self.engine.tokenize(&rendered))
+    }
+
+    /// Token ids of the cached KV prefix (for sidecar/checksum bookkeeping
+    /// by persistence layers).
+    pub fn kv_token_ids(&self) -> Vec<i32> {
+        self.token_history[..self.kv_len.min(self.token_history.len())]
+            .iter()
+            .map(|t| t.0)
+            .collect()
+    }
+
+    /// Token ids of the closed rendering of the current history (no
+    /// generation prompt); empty history yields an empty vec.
+    pub fn history_token_ids(&self) -> Result<Vec<i32>> {
+        Ok(self.render_history_tokens()?.iter().map(|t| t.0).collect())
+    }
+
+    /// Save the KV state of the cached prefix (`kv_len` tokens) to
+    /// `path` via `llama_state_seq_*`. Returns the number of tokens saved.
+    /// Errors when there is no cached state to save.
+    pub fn save_kv_state(&self, path: &Path) -> Result<usize> {
+        if self.kv_len == 0 {
+            return err("no KV state to save (kv_len = 0)");
+        }
+        let n = self.kv_len.min(self.token_history.len());
+        self.ctx
+            .state_seq_save_file(path, 0, &self.token_history[..n])
+            .map_err(|e| {
+                EngineError(format!("save KV state {}: {e}", path.display()))
+            })?;
+        Ok(n)
+    }
+
+    /// Load a KV state saved by [`Self::save_kv_state`] into this session,
+    /// replacing the KV cache and token history. Returns the number of
+    /// restored tokens. The next turn prefix-verifies the restored tokens
+    /// against its rendering and rebuilds on mismatch, so a stale or
+    /// foreign state file is safe (just useless).
+    pub fn load_kv_state(&mut self, path: &Path) -> Result<usize> {
+        self.invalidate_cache();
+        let max_tokens = self.engine.config.n_ctx as usize;
+        let (tokens, _bytes) = self
+            .ctx
+            .state_seq_load_file(path, 0, max_tokens)
+            .map_err(|e| {
+                EngineError(format!("load KV state {}: {e}", path.display()))
+            })?;
+        if tokens.is_empty() {
+            return err(format!("KV state {} contains no tokens", path.display()));
+        }
+        if tokens.len() > max_tokens {
+            return err(format!(
+                "KV state {} has {} tokens > n_ctx {max_tokens}",
+                path.display(),
+                tokens.len()
+            ));
+        }
+        self.token_history = tokens;
+        self.kv_len = self.token_history.len();
+        Ok(self.kv_len)
     }
 
     /// Keep only the first `keep_messages` non-system messages (the
@@ -1538,5 +1623,30 @@ mod tests {
             .expect("generate");
         assert!(stats.gen_tokens > 0, "expected at least one generated token");
         assert!(!collected.is_empty(), "expected streamed text");
+    }
+
+    #[test]
+    #[ignore = "needs a GGUF model via RPCHAT_TEST_MODEL"]
+    fn model_kv_state_save_load_roundtrip() {
+        let Ok(path) = std::env::var("RPCHAT_TEST_MODEL") else {
+            return;
+        };
+        let engine = Engine::load(Path::new(&path), 2048, Some(4), 0).expect("load model");
+        let mut sp = SamplerParams::default();
+        sp.temperature = 0.0;
+        sp.max_tokens = 8;
+        let mut a = engine.new_session_with_system(Some("You are terse.")).unwrap();
+        let (reply1, _) = a.chat_turn("Name a color.", &sp, |_| {}).unwrap();
+        let mut b = engine.new_session_with_system(Some("You are terse.")).unwrap();
+        let state = std::env::temp_dir().join(format!("rpchat-kv-{}.bin", std::process::id()));
+        let saved = a.save_kv_state(&state).expect("save kv");
+        assert!(saved > 0);
+        b.set_history(a.messages());
+        let loaded = b.load_kv_state(&state).expect("load kv");
+        assert_eq!(loaded, saved);
+        let (reply2, stats) = b.chat_turn("Name another color.", &sp, |_| {}).unwrap();
+        assert!(stats.cached_tokens > 0, "expected KV reuse after load");
+        assert!(!reply1.is_empty() && !reply2.is_empty());
+        let _ = std::fs::remove_file(&state);
     }
 }

@@ -56,6 +56,12 @@
 //! the core `Session` (KV cache) is rebuilt lazily on first generation —
 //! `reset` + feed-only replay (`Session::load_history`) — and then kept
 //! in sync (history is re-derived from the core session after each turn).
+//! KV state (E3): after every completed turn the cached token prefix is
+//! saved to `<data-dir>/states/<id>.bin` (llama_state_seq format) with a
+//! JSON sidecar `<id>.json` `{tokens_hash,tokens_len,updated_ms}`; on
+//! restart `ensure_core` restores it (sidecar + prefix-of-render verified)
+//! instead of replaying, and falls back to replay when anything does not
+//! match. Truncate/regenerate/reset/delete remove the pair.
 //! If a post-generation persist fails, the streamed reply still succeeds
 //! and a warning is logged (the next successful mutation re-persists).
 //!
@@ -613,6 +619,128 @@ fn session_path(data_dir: &Path, id: &str) -> PathBuf {
         .join(format!("{}.json", file_stem(id)))
 }
 
+// -------------------------------------------------------- KV state persistence
+
+/// KV state blob for a session (`llama_state_seq_*` file format).
+fn kv_state_path(data_dir: &Path, id: &str) -> PathBuf {
+    data_dir
+        .join("states")
+        .join(format!("{}.bin", file_stem(id)))
+}
+
+/// JSON sidecar next to the KV state: hash + length of the saved token
+/// prefix, so a stale/foreign blob is discarded instead of loaded.
+fn kv_meta_path(data_dir: &Path, id: &str) -> PathBuf {
+    data_dir
+        .join("states")
+        .join(format!("{}.json", file_stem(id)))
+}
+
+/// Sidecar for `<states>/<id>.bin`: FNV-1a over the token ids plus their
+/// count. Written after the blob; verified before trusting it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct KvSidecar {
+    tokens_hash: u64,
+    tokens_len: usize,
+    updated_ms: u64,
+}
+
+/// Stable 64-bit FNV-1a over token ids (no crypto dep needed: this only
+/// guards a local cache against stale/mismatched files).
+fn tokens_hash(tokens: &[i32]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for t in tokens {
+        for b in t.to_le_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h
+}
+
+fn remove_kv_state(data_dir: &Path, id: &str) {
+    remove_file_quiet(&kv_state_path(data_dir, id));
+    remove_file_quiet(&kv_meta_path(data_dir, id));
+}
+
+/// Persist the KV prefix of `core` plus its sidecar. Best effort: a failed
+/// save logs a warning and removes a half-written pair; the chat turn
+/// itself already succeeded.
+fn save_kv_state(data_dir: &Path, id: &str, core: &Session) {
+    if core.kv_len() == 0 {
+        return;
+    }
+    let bin = kv_state_path(data_dir, id);
+    if let Err(e) = core.save_kv_state(&bin) {
+        eprintln!("warning: save KV state {id}: {e}");
+        remove_kv_state(data_dir, id);
+        return;
+    }
+    let ids = core.kv_token_ids();
+    let sidecar = KvSidecar {
+        tokens_hash: tokens_hash(&ids),
+        tokens_len: ids.len(),
+        updated_ms: now_millis(),
+    };
+    let value = match serde_json::to_value(&sidecar) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("warning: encode KV sidecar {id}: {e}");
+            remove_kv_state(data_dir, id);
+            return;
+        }
+    };
+    if let Err(e) = write_json_atomic(&kv_meta_path(data_dir, id), &value) {
+        eprintln!("warning: persist KV sidecar {id}: {e}");
+        remove_kv_state(data_dir, id);
+    }
+}
+
+/// Try to restore KV for a freshly built session whose history was just
+/// adopted via [`Session::set_history`]. The sidecar must match the loaded
+/// tokens and those tokens must be a prefix of the closed history render
+/// (the saved prefix ends mid-turn: generation prompt + reply); otherwise
+/// the files are discarded and the caller replays the history instead.
+fn try_restore_kv(core: &mut Session, data_dir: &Path, id: &str) -> bool {
+    let bin = kv_state_path(data_dir, id);
+    let meta = kv_meta_path(data_dir, id);
+    if !bin.is_file() || !meta.is_file() {
+        return false;
+    }
+    let sidecar: KvSidecar = match std::fs::read_to_string(&meta)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+    {
+        Some(s) => s,
+        None => {
+            remove_kv_state(data_dir, id);
+            return false;
+        }
+    };
+    if let Err(e) = core.load_kv_state(&bin) {
+        eprintln!("warning: KV restore {id}: {e}; replaying history");
+        remove_kv_state(data_dir, id);
+        return false;
+    }
+    let ids = core.kv_token_ids();
+    if ids.len() != sidecar.tokens_len || tokens_hash(&ids) != sidecar.tokens_hash {
+        remove_kv_state(data_dir, id);
+        return false;
+    }
+    let render = match core.history_token_ids() {
+        Ok(r) => r,
+        Err(_) => {
+            remove_kv_state(data_dir, id);
+            return false;
+        }
+    };
+    if render.len() < ids.len() || render[..ids.len()] != ids[..] {
+        remove_kv_state(data_dir, id);
+        return false;
+    }
+    true
+}
+
 fn write_json_atomic(path: &Path, value: &Value) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
@@ -971,7 +1099,16 @@ enum GenKind {
 /// Lazily create the core session for an entry and feed-only replay its
 /// stored history (non-empty history only; an empty history needs no
 /// replay and the first turn feeds from the system up).
-fn ensure_core(engine: &'static Engine, entry: &mut SessionEntry) -> Result<(), String> {
+///
+/// E3 resume: if a KV state blob + sidecar exist for the session and
+/// verify ([`try_restore_kv`]), the history is adopted without replay and
+/// the next turn feeds only its suffix; otherwise the history is replayed
+/// once into a fresh KV.
+fn ensure_core(
+    engine: &'static Engine,
+    data_dir: &Path,
+    entry: &mut SessionEntry,
+) -> Result<(), String> {
     if entry.core.is_some() {
         return Ok(());
     }
@@ -986,9 +1123,12 @@ fn ensure_core(engine: &'static Engine, entry: &mut SessionEntry) -> Result<(), 
         .map_err(|e| e.to_string())?;
     if !entry.history.is_empty() {
         let history: Vec<ChatMsg> = entry.history.iter().map(StoredMessage::to_chat_msg).collect();
-        // On failure the fresh session is dropped (entry.core stays
-        // None) so the next attempt retries from scratch.
-        session.load_history(&history).map_err(|e| e.to_string())?;
+        session.set_history(&history);
+        if !try_restore_kv(&mut session, data_dir, &entry.id) {
+            // On failure the fresh session is dropped (entry.core stays
+            // None) so the next attempt retries from scratch.
+            session.load_history(&history).map_err(|e| e.to_string())?;
+        }
     }
     entry.core = Some(session);
     Ok(())
@@ -1043,7 +1183,7 @@ fn run_generation(
     };
 
     let result = (|| -> Result<(String, GenStats), String> {
-        ensure_core(engine, &mut entry)?;
+        ensure_core(engine, &data_dir, &mut entry)?;
         let base = render_system_prompt(
             &entry.character.name,
             &entry.character.persona,
@@ -1075,6 +1215,11 @@ fn run_generation(
             }
         };
         entry.history = history_from_core(&core);
+        if result.is_ok() {
+            // Persist the post-turn KV prefix so a restarted server resumes
+            // instead of replaying the whole history (E3).
+            save_kv_state(&data_dir, &entry.id, &core);
+        }
         entry.core = Some(core);
         entry.updated_ms = now_millis();
         if result.is_ok() {
@@ -1305,6 +1450,7 @@ fn remove_session(state: &AppState, session_id: &str) -> bool {
     let removed = lock_sessions(&state.sessions).remove(session_id).is_some();
     if removed {
         remove_file_quiet(&session_path(&state.data_dir, session_id));
+        remove_kv_state(&state.data_dir, session_id);
     }
     removed
 }
@@ -1391,6 +1537,11 @@ async fn gen_action(
     let data_dir = state.data_dir.clone();
     let sampler_input = req.sampler;
     let sid_for_work = session_id.clone();
+    if matches!(&kind, GenKind::Regenerate) {
+        // The regenerated reply replaces the trailing one: any persisted KV
+        // prefix for it is stale (E3 invalidation).
+        remove_kv_state(&data_dir, &session_id);
+    }
     let sse = spawn_generation(&state, session_id, move |token_tx| {
         run_generation(
             engine,
@@ -1445,6 +1596,8 @@ async fn truncate_chat(
     if core_failed {
         entry.core = None;
     }
+    // Truncation makes any persisted KV prefix stale (E3 invalidation).
+    remove_kv_state(&state.data_dir, &req.session_id);
     entry.updated_ms = now_millis();
     if let Err(e) = persist_session(&state.data_dir, entry) {
         eprintln!("warning: persist session {}: {e}", entry.id);
@@ -1467,6 +1620,7 @@ async fn reset_session(
             // system it stored; the next turn lazily rebuilds from the
             // stored character card + empty history.
             entry.core = None;
+            remove_kv_state(&state.data_dir, &req.session_id);
             entry.updated_ms = now_millis();
             if let Err(e) = persist_session(&state.data_dir, entry) {
                 eprintln!("warning: persist session {}: {e}", entry.id);
@@ -1515,7 +1669,7 @@ async fn main() {
         }
     };
 
-    for sub in ["characters", "sessions"] {
+    for sub in ["characters", "sessions", "states"] {
         let dir = cfg.data_dir.join(sub);
         if let Err(e) = std::fs::create_dir_all(&dir) {
             eprintln!("error: create data dir {}: {e}", dir.display());
@@ -1946,6 +2100,32 @@ mod tests {
             serde_json::from_str(r#"{"id":"s-9"}"#).unwrap();
         assert_eq!(minimal.messages.len(), 0);
         assert_eq!(minimal.sampler.max_tokens, 256);
+    }
+
+    #[test]
+    fn kv_sidecar_hash_and_paths() {
+        // FNV-1a is deterministic and order/content sensitive.
+        assert_eq!(tokens_hash(&[]), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(tokens_hash(&[1, 2, 3]), tokens_hash(&[1, 2, 3]));
+        assert_ne!(tokens_hash(&[1, 2, 3]), tokens_hash(&[1, 3, 2]));
+        assert_ne!(tokens_hash(&[1]), tokens_hash(&[1, 0]));
+        let sidecar = KvSidecar {
+            tokens_hash: tokens_hash(&[7, 8]),
+            tokens_len: 2,
+            updated_ms: 5,
+        };
+        let v = serde_json::to_value(&sidecar).unwrap();
+        assert_eq!(v["tokens_len"], 2);
+        let back: KvSidecar = serde_json::from_value(v).unwrap();
+        assert_eq!(back, sidecar);
+        // State files share the sanitized session id stem.
+        let dir = PathBuf::from("data");
+        assert_eq!(kv_state_path(&dir, "s-1-2-3"), dir.join("states").join("s-1-2-3.bin"));
+        assert_eq!(kv_meta_path(&dir, "s-1-2-3"), dir.join("states").join("s-1-2-3.json"));
+        let hostile = kv_state_path(&dir, "../evil");
+        let name = hostile.file_name().unwrap().to_string_lossy();
+        assert!(!name.contains('/') && !name.contains('\\'));
+        assert_eq!(hostile.parent(), Some(dir.join("states").as_path()));
     }
 
     #[test]
