@@ -81,7 +81,9 @@ impl Default for EngineConfig {
 }
 
 /// Sampler knobs. Defaults match the design spec's RP preset family
-/// (temp 0.8 / top-p 0.95 / min-p 0.05).
+/// (temp 0.8 / top-p 0.95 / min-p 0.05) plus neutral repetition-control
+/// values (E2): penalties off (repeat 1.0, freq/present 0) and DRY off
+/// (multiplier 0), so the default chain is exactly the pre-E2 one.
 #[derive(Debug, Clone)]
 pub struct SamplerParams {
     pub temperature: f32,
@@ -94,6 +96,20 @@ pub struct SamplerParams {
     /// one (the reply is truncated before it, and streamed pieces that are
     /// a prefix of a stop string are held back until it is decided).
     pub stop_seqs: Vec<String>,
+    /// Repetition penalty (1.0 = off).
+    pub repeat_penalty: f32,
+    /// Last-N window for the penalties and DRY samplers (0 = disabled).
+    pub repeat_last_n: i32,
+    /// Frequency penalty (0.0 = off).
+    pub freq_penalty: f32,
+    /// Presence penalty (0.0 = off).
+    pub present_penalty: f32,
+    /// DRY repetition penalty multiplier (0.0 = off).
+    pub dry_multiplier: f32,
+    /// DRY exponential base (only used when `dry_multiplier > 0`).
+    pub dry_base: f32,
+    /// DRY minimum repeat length before it penalizes (0 = every repeat).
+    pub dry_allowed_len: i32,
 }
 
 impl Default for SamplerParams {
@@ -105,6 +121,13 @@ impl Default for SamplerParams {
             seed: 1234,
             max_tokens: 256,
             stop_seqs: Vec::new(),
+            repeat_penalty: 1.0,
+            repeat_last_n: 64,
+            freq_penalty: 0.0,
+            present_penalty: 0.0,
+            dry_multiplier: 0.0,
+            dry_base: 1.75,
+            dry_allowed_len: 2,
         }
     }
 }
@@ -209,6 +232,36 @@ fn validate_sampler(sp: &SamplerParams) -> Result<()> {
     }
     if sp.stop_seqs.iter().any(|s| s.is_empty()) {
         return err("stop_seqs must not contain empty strings");
+    }
+    if !sp.repeat_penalty.is_finite() || sp.repeat_penalty <= 0.0 {
+        return err(format!(
+            "invalid repeat_penalty {} (want > 0, 1.0 = off)",
+            sp.repeat_penalty
+        ));
+    }
+    if sp.repeat_last_n < 0 {
+        return err(format!(
+            "invalid repeat_last_n {} (want >= 0, 0 = disabled)",
+            sp.repeat_last_n
+        ));
+    }
+    if !sp.freq_penalty.is_finite() || !sp.present_penalty.is_finite() {
+        return err("freq_penalty/present_penalty must be finite");
+    }
+    if !sp.dry_multiplier.is_finite() || sp.dry_multiplier < 0.0 {
+        return err(format!(
+            "invalid dry_multiplier {} (want >= 0, 0 = off)",
+            sp.dry_multiplier
+        ));
+    }
+    if !sp.dry_base.is_finite() || sp.dry_base <= 1.0 {
+        return err(format!("invalid dry_base {} (want > 1)", sp.dry_base));
+    }
+    if sp.dry_allowed_len < 0 {
+        return err(format!(
+            "invalid dry_allowed_len {} (want >= 0)",
+            sp.dry_allowed_len
+        ));
     }
     Ok(())
 }
@@ -566,6 +619,7 @@ impl Engine {
         let run = run_generation(
             &mut ctx,
             &vocab,
+            &self.model,
             prompt_len as i32,
             &mut batch,
             sampler,
@@ -933,6 +987,7 @@ impl<'engine> Session<'engine> {
             match run_generation(
                 &mut self.ctx,
                 &vocab,
+                &self.engine.model,
                 rendered_tokens.len() as i32,
                 &mut batch,
                 sampler,
@@ -1029,13 +1084,14 @@ struct GenRun {
 fn run_generation(
     ctx: &mut LlamaContext,
     vocab: &LlamaVocab,
+    model: &LlamaModel,
     start_pos: i32,
     batch: &mut LlamaBatch,
     sampler: &SamplerParams,
     on_token: &mut dyn FnMut(&str),
     _batch_cap: usize,
 ) -> Result<GenRun> {
-    let mut chain = build_sampler(sampler);
+    let mut chain = build_sampler(sampler, model);
     let mut text = String::new();
     let mut emitted = 0usize;
     let mut pending_bytes: Vec<u8> = Vec::new();
@@ -1116,19 +1172,99 @@ fn run_generation(
     })
 }
 
-fn build_sampler(sp: &SamplerParams) -> LlamaSampler {
-    if sp.temperature == 0.0 {
-        return LlamaSampler::chain_simple([LlamaSampler::greedy()]);
+/// One step of the sampler chain in application order. A pure description
+/// of [`build_sampler`] so the params-to-chain mapping is unit-testable
+/// without loading a model.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SamplerStep {
+    /// Repetition/frequency/presence penalties.
+    Penalties {
+        last_n: i32,
+        repeat: f32,
+        freq: f32,
+        present: f32,
+    },
+    /// DRY repetition penalty (sequence breakers: newline).
+    Dry {
+        multiplier: f32,
+        base: f32,
+        allowed_len: i32,
+        last_n: i32,
+    },
+    TopP(f32),
+    MinP(f32),
+    Temp(f32),
+    Dist(u32),
+    Greedy,
+}
+
+/// Map sampler params to ordered chain steps.
+///
+/// Order: penalties, DRY, then truncation/temperature/distribution - the
+/// llama.cpp convention (penalties act on logits before truncation).
+/// Neutral values are omitted (`repeat_penalty` 1.0 with zero
+/// freq/present, `dry_multiplier` 0), so [`SamplerParams::default`]
+/// yields exactly the pre-E2 chain. Temperature 0 selects greedy sampling
+/// (after any configured penalties).
+pub fn sampler_steps(sp: &SamplerParams) -> Vec<SamplerStep> {
+    let mut steps = Vec::new();
+    if sp.repeat_last_n > 0
+        && (sp.repeat_penalty != 1.0 || sp.freq_penalty != 0.0 || sp.present_penalty != 0.0)
+    {
+        steps.push(SamplerStep::Penalties {
+            last_n: sp.repeat_last_n,
+            repeat: sp.repeat_penalty,
+            freq: sp.freq_penalty,
+            present: sp.present_penalty,
+        });
     }
-    let mut chain: Vec<LlamaSampler> = Vec::with_capacity(4);
+    if sp.dry_multiplier > 0.0 && sp.repeat_last_n > 0 {
+        steps.push(SamplerStep::Dry {
+            multiplier: sp.dry_multiplier,
+            base: sp.dry_base,
+            allowed_len: sp.dry_allowed_len,
+            last_n: sp.repeat_last_n,
+        });
+    }
+    if sp.temperature == 0.0 {
+        steps.push(SamplerStep::Greedy);
+        return steps;
+    }
     if sp.top_p < 1.0 {
-        chain.push(LlamaSampler::top_p(sp.top_p, 1));
+        steps.push(SamplerStep::TopP(sp.top_p));
     }
     if sp.min_p > 0.0 {
-        chain.push(LlamaSampler::min_p(sp.min_p, 1));
+        steps.push(SamplerStep::MinP(sp.min_p));
     }
-    chain.push(LlamaSampler::temp(sp.temperature));
-    chain.push(LlamaSampler::dist(sp.seed));
+    steps.push(SamplerStep::Temp(sp.temperature));
+    steps.push(SamplerStep::Dist(sp.seed));
+    steps
+}
+
+fn build_sampler(sp: &SamplerParams, model: &LlamaModel) -> LlamaSampler {
+    let steps = sampler_steps(sp);
+    let mut chain: Vec<LlamaSampler> = Vec::with_capacity(steps.len());
+    for step in steps {
+        chain.push(match step {
+            SamplerStep::Penalties {
+                last_n,
+                repeat,
+                freq,
+                present,
+            } => LlamaSampler::penalties(model.n_vocab(), last_n, repeat, freq, present),
+            SamplerStep::Dry {
+                multiplier,
+                base,
+                allowed_len,
+                last_n,
+            } => LlamaSampler::dry(model, multiplier, base, allowed_len, last_n, ["\n"]),
+            SamplerStep::TopP(p) => LlamaSampler::top_p(p, 1),
+            SamplerStep::MinP(p) => LlamaSampler::min_p(p, 1),
+            SamplerStep::Temp(t) => LlamaSampler::temp(t),
+            SamplerStep::Dist(seed) => LlamaSampler::dist(seed),
+            SamplerStep::Greedy => LlamaSampler::greedy(),
+        });
+    }
     LlamaSampler::chain_simple(chain)
 }
 
@@ -1239,6 +1375,90 @@ mod tests {
         sp.top_p = 0.95;
         sp.stop_seqs = vec![String::new()];
         assert!(validate_sampler(&sp).is_err());
+        sp.stop_seqs.clear();
+        sp.repeat_penalty = 0.0;
+        assert!(validate_sampler(&sp).is_err());
+        sp.repeat_penalty = 1.0;
+        sp.repeat_last_n = -1;
+        assert!(validate_sampler(&sp).is_err());
+        sp.repeat_last_n = 64;
+        sp.dry_base = 1.0;
+        assert!(validate_sampler(&sp).is_err());
+    }
+
+    #[test]
+    fn sampler_steps_default_is_pre_e2_chain() {
+        // Neutral penalties + DRY off: exactly top_p, min_p, temp, dist.
+        assert_eq!(
+            sampler_steps(&SamplerParams::default()),
+            vec![
+                SamplerStep::TopP(0.95),
+                SamplerStep::MinP(0.05),
+                SamplerStep::Temp(0.8),
+                SamplerStep::Dist(1234),
+            ]
+        );
+    }
+
+    #[test]
+    fn sampler_steps_greedy_when_temp_zero() {
+        let mut sp = SamplerParams::default();
+        sp.temperature = 0.0;
+        assert_eq!(sampler_steps(&sp), vec![SamplerStep::Greedy]);
+        // Penalties still apply before greedy when configured.
+        sp.repeat_penalty = 1.1;
+        assert_eq!(
+            sampler_steps(&sp),
+            vec![
+                SamplerStep::Penalties {
+                    last_n: 64,
+                    repeat: 1.1,
+                    freq: 0.0,
+                    present: 0.0,
+                },
+                SamplerStep::Greedy,
+            ]
+        );
+    }
+
+    #[test]
+    fn sampler_steps_penalties_then_dry_before_truncation() {
+        let mut sp = SamplerParams::default();
+        sp.repeat_penalty = 1.15;
+        sp.freq_penalty = 0.1;
+        sp.present_penalty = 0.2;
+        sp.dry_multiplier = 0.8;
+        let steps = sampler_steps(&sp);
+        assert_eq!(
+            steps[0],
+            SamplerStep::Penalties {
+                last_n: 64,
+                repeat: 1.15,
+                freq: 0.1,
+                present: 0.2,
+            }
+        );
+        assert_eq!(
+            steps[1],
+            SamplerStep::Dry {
+                multiplier: 0.8,
+                base: 1.75,
+                allowed_len: 2,
+                last_n: 64,
+            }
+        );
+        assert_eq!(steps[2], SamplerStep::TopP(0.95));
+        // repeat_last_n = 0 disables both repetition samplers.
+        sp.repeat_last_n = 0;
+        assert_eq!(
+            sampler_steps(&sp),
+            vec![
+                SamplerStep::TopP(0.95),
+                SamplerStep::MinP(0.05),
+                SamplerStep::Temp(0.8),
+                SamplerStep::Dist(1234),
+            ]
+        );
     }
 
     #[test]

@@ -21,7 +21,8 @@
 //! - `DELETE /api/session/{id}` -> `{ok, session_id}` (also legacy
 //!   `DELETE /api/session` with a `{session_id}` body)
 //! - `POST /api/chat` `{session_id?, character?, message,
-//!   sampler?{temp,top_p,min_p,max_tokens},
+//!   sampler?{temp,top_p,min_p,max_tokens,seed,repeat_penalty,repeat_last_n,
+//!   freq_penalty,present_penalty,dry_multiplier,dry_base,dry_allowed_len},
 //!   worldinfo?[{keys,content,enabled}]}` -> SSE `token{text}` /
 //!   `done{session_id,reply,stats{fed_tokens,cached_tokens,gen_tokens,
 //!   tok_per_sec,elapsed_ms}}` / `error{message,session_id}`.
@@ -322,13 +323,43 @@ impl StoredMessage {
 
 /// Sampler settings as stored on a session and returned by
 /// `GET /api/session/{id}`. Defaults are the spec RP preset
-/// (temp 0.8 / top_p 0.95 / min_p 0.05 / max_tokens 256).
+/// (temp 0.8 / top_p 0.95 / min_p 0.05 / max_tokens 256) plus neutral
+/// repetition-control values (E2, see [`SamplerParams::default`]); the
+/// serde defaults on the new fields keep pre-E2 stored sessions loading.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct SamplerWire {
     temp: f32,
     top_p: f32,
     min_p: f32,
     max_tokens: usize,
+    #[serde(default = "default_repeat_penalty")]
+    repeat_penalty: f32,
+    #[serde(default = "default_repeat_last_n")]
+    repeat_last_n: i32,
+    #[serde(default)]
+    freq_penalty: f32,
+    #[serde(default)]
+    present_penalty: f32,
+    #[serde(default)]
+    dry_multiplier: f32,
+    #[serde(default = "default_dry_base")]
+    dry_base: f32,
+    #[serde(default = "default_dry_allowed_len")]
+    dry_allowed_len: i32,
+}
+
+// Keep these in lockstep with SamplerParams::default (unit-tested).
+fn default_repeat_penalty() -> f32 {
+    1.0
+}
+fn default_repeat_last_n() -> i32 {
+    64
+}
+fn default_dry_base() -> f32 {
+    1.75
+}
+fn default_dry_allowed_len() -> i32 {
+    2
 }
 
 impl Default for SamplerWire {
@@ -339,19 +370,34 @@ impl Default for SamplerWire {
             top_p: d.top_p,
             min_p: d.min_p,
             max_tokens: d.max_tokens,
+            repeat_penalty: d.repeat_penalty,
+            repeat_last_n: d.repeat_last_n,
+            freq_penalty: d.freq_penalty,
+            present_penalty: d.present_penalty,
+            dry_multiplier: d.dry_multiplier,
+            dry_base: d.dry_base,
+            dry_allowed_len: d.dry_allowed_len,
         }
     }
 }
 
 impl SamplerWire {
     fn to_core(&self) -> SamplerParams {
+        let d = SamplerParams::default();
         SamplerParams {
             temperature: self.temp,
             top_p: self.top_p,
             min_p: self.min_p,
-            seed: SamplerParams::default().seed,
+            seed: d.seed,
             max_tokens: self.max_tokens,
             stop_seqs: Vec::new(),
+            repeat_penalty: self.repeat_penalty,
+            repeat_last_n: self.repeat_last_n,
+            freq_penalty: self.freq_penalty,
+            present_penalty: self.present_penalty,
+            dry_multiplier: self.dry_multiplier,
+            dry_base: self.dry_base,
+            dry_allowed_len: self.dry_allowed_len,
         }
     }
 
@@ -361,6 +407,13 @@ impl SamplerWire {
             top_p: sp.top_p,
             min_p: sp.min_p,
             max_tokens: sp.max_tokens,
+            repeat_penalty: sp.repeat_penalty,
+            repeat_last_n: sp.repeat_last_n,
+            freq_penalty: sp.freq_penalty,
+            present_penalty: sp.present_penalty,
+            dry_multiplier: sp.dry_multiplier,
+            dry_base: sp.dry_base,
+            dry_allowed_len: sp.dry_allowed_len,
         }
     }
 }
@@ -750,32 +803,61 @@ struct SamplerInput {
     min_p: Option<f32>,
     max_tokens: Option<usize>,
     seed: Option<u32>,
+    repeat_penalty: Option<f32>,
+    repeat_last_n: Option<i32>,
+    freq_penalty: Option<f32>,
+    present_penalty: Option<f32>,
+    dry_multiplier: Option<f32>,
+    dry_base: Option<f32>,
+    dry_allowed_len: Option<i32>,
 }
 
 /// Build core sampler params from the (fully optional) wire input.
 /// Defaults are the spec RP preset: temp 0.8, top_p 0.95, min_p 0.05,
-/// max_tokens 256. Range validation stays in rpchat-core and surfaces
-/// to the client as an SSE `error` event.
+/// max_tokens 256, penalties off, DRY off. Range validation stays in
+/// rpchat-core and surfaces to the client as an SSE `error` event.
 fn sampler_from_input(input: Option<&SamplerInput>) -> SamplerParams {
-    let d = SamplerParams::default();
-    let (temp, top_p, min_p, max_tokens, seed) = match input {
-        Some(s) => (
-            s.temp.unwrap_or(d.temperature),
-            s.top_p.unwrap_or(d.top_p),
-            s.min_p.unwrap_or(d.min_p),
-            s.max_tokens.unwrap_or(d.max_tokens),
-            s.seed.unwrap_or(d.seed),
-        ),
-        None => (d.temperature, d.top_p, d.min_p, d.max_tokens, d.seed),
+    let mut sp = SamplerParams::default();
+    let Some(s) = input else {
+        return sp;
     };
-    SamplerParams {
-        temperature: temp,
-        top_p,
-        min_p,
-        seed,
-        max_tokens,
-        stop_seqs: Vec::new(),
+    if let Some(v) = s.temp {
+        sp.temperature = v;
     }
+    if let Some(v) = s.top_p {
+        sp.top_p = v;
+    }
+    if let Some(v) = s.min_p {
+        sp.min_p = v;
+    }
+    if let Some(v) = s.max_tokens {
+        sp.max_tokens = v;
+    }
+    if let Some(v) = s.seed {
+        sp.seed = v;
+    }
+    if let Some(v) = s.repeat_penalty {
+        sp.repeat_penalty = v;
+    }
+    if let Some(v) = s.repeat_last_n {
+        sp.repeat_last_n = v;
+    }
+    if let Some(v) = s.freq_penalty {
+        sp.freq_penalty = v;
+    }
+    if let Some(v) = s.present_penalty {
+        sp.present_penalty = v;
+    }
+    if let Some(v) = s.dry_multiplier {
+        sp.dry_multiplier = v;
+    }
+    if let Some(v) = s.dry_base {
+        sp.dry_base = v;
+    }
+    if let Some(v) = s.dry_allowed_len {
+        sp.dry_allowed_len = v;
+    }
+    sp
 }
 
 /// Explicit sampler input wins; otherwise the session's stored sampler.
@@ -1604,17 +1686,42 @@ mod tests {
             (d.temperature, d.top_p, d.min_p, d.max_tokens),
             (0.8, 0.95, 0.05, 256)
         );
+        assert_eq!((d.repeat_penalty, d.repeat_last_n, d.dry_multiplier), (1.0, 64, 0.0));
         let input = SamplerInput {
             temp: Some(1.2),
             top_p: None,
             min_p: Some(0.1),
             max_tokens: Some(64),
             seed: None,
+            ..SamplerInput::default()
         };
         let s = sampler_from_input(Some(&input));
         assert_eq!(
             (s.temperature, s.top_p, s.min_p, s.max_tokens),
             (1.2, 0.95, 0.1, 64)
+        );
+        let input = SamplerInput {
+            repeat_penalty: Some(1.1),
+            repeat_last_n: Some(32),
+            freq_penalty: Some(0.1),
+            present_penalty: Some(0.2),
+            dry_multiplier: Some(0.8),
+            dry_base: Some(1.5),
+            dry_allowed_len: Some(3),
+            ..SamplerInput::default()
+        };
+        let s = sampler_from_input(Some(&input));
+        assert_eq!(
+            (
+                s.repeat_penalty,
+                s.repeat_last_n,
+                s.freq_penalty,
+                s.present_penalty,
+                s.dry_multiplier,
+                s.dry_base,
+                s.dry_allowed_len
+            ),
+            (1.1, 32, 0.1, 0.2, 0.8, 1.5, 3)
         );
     }
 
@@ -1622,6 +1729,19 @@ mod tests {
     fn sampler_wire_defaults_match_core_preset() {
         let w = SamplerWire::default();
         assert_eq!((w.temp, w.top_p, w.min_p, w.max_tokens), (0.8, 0.95, 0.05, 256));
+        let d = SamplerParams::default();
+        assert_eq!(
+            (w.repeat_penalty, w.repeat_last_n, w.dry_base, w.dry_allowed_len),
+            (d.repeat_penalty, d.repeat_last_n, d.dry_base, d.dry_allowed_len)
+        );
+        // Serde defaults on new fields keep pre-E2 stored sessions loading.
+        let legacy: SamplerWire =
+            serde_json::from_str(r#"{"temp":0.7,"top_p":0.9,"min_p":0.02,"max_tokens":128}"#)
+                .unwrap();
+        assert_eq!(
+            (legacy.repeat_penalty, legacy.repeat_last_n, legacy.dry_multiplier),
+            (1.0, 64, 0.0)
+        );
         let core = w.to_core();
         assert_eq!(core.temperature, 0.8);
         assert_eq!(SamplerWire::from_core(&core), w);

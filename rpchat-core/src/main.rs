@@ -24,7 +24,9 @@ use rpchat_core::{Engine, SamplerParams};
 
 const USAGE: &str = "usage: rpchat-test --model PATH (--prompt TEXT | --prompt-file PATH | --chat) \
 [--system TEXT] [--max-tokens N] [--ctx N] [--threads N] [--gpu-layers N] \
-[--temp F] [--top-p F] [--min-p F] [--seed N] [--stop TEXT ...]";
+[--temp F] [--top-p F] [--min-p F] [--seed N] [--stop TEXT ...] \
+[--repeat-penalty F] [--repeat-last-n N] [--freq-penalty F] [--present-penalty F] \
+[--dry-multiplier F] [--dry-base F] [--dry-allowed-len N]";
 
 struct Args {
     model: PathBuf,
@@ -117,6 +119,41 @@ fn parse_args() -> Result<Args, String> {
                     .map_err(|_| "--seed must be a non-negative integer".to_string())?
             }
             "--stop" => sampler.stop_seqs.push(take_value("--stop")?),
+            "--repeat-penalty" => {
+                sampler.repeat_penalty = take_value("--repeat-penalty")?
+                    .parse()
+                    .map_err(|_| "--repeat-penalty must be a number".to_string())?
+            }
+            "--repeat-last-n" => {
+                sampler.repeat_last_n = take_value("--repeat-last-n")?
+                    .parse()
+                    .map_err(|_| "--repeat-last-n must be an integer".to_string())?
+            }
+            "--freq-penalty" => {
+                sampler.freq_penalty = take_value("--freq-penalty")?
+                    .parse()
+                    .map_err(|_| "--freq-penalty must be a number".to_string())?
+            }
+            "--present-penalty" => {
+                sampler.present_penalty = take_value("--present-penalty")?
+                    .parse()
+                    .map_err(|_| "--present-penalty must be a number".to_string())?
+            }
+            "--dry-multiplier" => {
+                sampler.dry_multiplier = take_value("--dry-multiplier")?
+                    .parse()
+                    .map_err(|_| "--dry-multiplier must be a number".to_string())?
+            }
+            "--dry-base" => {
+                sampler.dry_base = take_value("--dry-base")?
+                    .parse()
+                    .map_err(|_| "--dry-base must be a number".to_string())?
+            }
+            "--dry-allowed-len" => {
+                sampler.dry_allowed_len = take_value("--dry-allowed-len")?
+                    .parse()
+                    .map_err(|_| "--dry-allowed-len must be an integer".to_string())?
+            }
             "-h" | "--help" => return Err(USAGE.to_string()),
             other => {
                 if let Some((name, value)) = other.split_once('=') {
@@ -176,6 +213,41 @@ fn parse_args() -> Result<Args, String> {
                             })?
                         }
                         "--stop" => sampler.stop_seqs.push(value.to_string()),
+                        "--repeat-penalty" => {
+                            sampler.repeat_penalty = value.parse().map_err(|_| {
+                                "--repeat-penalty must be a number".to_string()
+                            })?
+                        }
+                        "--repeat-last-n" => {
+                            sampler.repeat_last_n = value.parse().map_err(|_| {
+                                "--repeat-last-n must be an integer".to_string()
+                            })?
+                        }
+                        "--freq-penalty" => {
+                            sampler.freq_penalty = value
+                                .parse()
+                                .map_err(|_| "--freq-penalty must be a number".to_string())?
+                        }
+                        "--present-penalty" => {
+                            sampler.present_penalty = value.parse().map_err(|_| {
+                                "--present-penalty must be a number".to_string()
+                            })?
+                        }
+                        "--dry-multiplier" => {
+                            sampler.dry_multiplier = value.parse().map_err(|_| {
+                                "--dry-multiplier must be a number".to_string()
+                            })?
+                        }
+                        "--dry-base" => {
+                            sampler.dry_base = value
+                                .parse()
+                                .map_err(|_| "--dry-base must be a number".to_string())?
+                        }
+                        "--dry-allowed-len" => {
+                            sampler.dry_allowed_len = value.parse().map_err(|_| {
+                                "--dry-allowed-len must be an integer".to_string()
+                            })?
+                        }
                         _ => return Err(format!("unknown argument {other}\n{USAGE}")),
                     }
                 } else {
