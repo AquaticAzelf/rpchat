@@ -57,12 +57,15 @@
 //! the core `Session` (KV cache) is rebuilt lazily on first generation —
 //! `reset` + feed-only replay (`Session::load_history`) — and then kept
 //! in sync (history is re-derived from the core session after each turn).
-//! KV state (E3): after every completed turn the cached token prefix is
+//! KV state (E3): after a completed turn the cached token prefix is
 //! saved to `<data-dir>/states/<id>.bin` (llama_state_seq format) with a
 //! JSON sidecar `<id>.json` `{tokens_hash,tokens_len,updated_ms}`; on
 //! restart `ensure_core` restores it (sidecar + prefix-of-render verified)
 //! instead of replaying, and falls back to replay when anything does not
-//! match. Truncate/regenerate/reset/delete remove the pair.
+//! match. Saves are debounced per session (at most once per
+//! `--kv-save-interval-secs`, default 60; 0 disables them) because the
+//! blob is large: a stale blob is verified and discarded, never trusted.
+//! Truncate/regenerate/reset/delete remove the pair.
 //! If a post-generation persist fails, the streamed reply still succeeds
 //! and a warning is logged (the next successful mutation re-persists).
 //!
@@ -72,6 +75,13 @@
 //! decode loop. While a generation for a session is in flight that
 //! session entry is out of the map, so reset/truncate/delete/get for it
 //! return 404 until the turn finishes (unchanged from phase 3b).
+//! Truncate takes the same gate before its blocking KV replay.
+//!
+//! Memory: at most one session keeps a live core (`LlamaContext`) at a
+//! time (LRU-1, see [`evict_other_cores`]); starting a turn for a session
+//! evicts every other cached core. Their KV blobs (if any) are on disk and
+//! the history is persisted, so an evicted session lazily restores on its
+//! next turn. The gate means an in-flight session is never the evicted one.
 //!
 //! Stop: closing the SSE stream (the frontend aborts the fetch) drops the
 //! receiver; the next token send fails, which sets a cooperative cancel
@@ -129,6 +139,9 @@ struct AppState {
     /// Set once the startup warmup decode finished (P2b). `/api/health`
     /// reports it; generation requests arriving earlier wait on `gate`.
     ready: Arc<AtomicBool>,
+    /// Minimum gap between per-turn KV blob saves per session (ms; 0
+    /// disables them). See `--kv-save-interval-secs`.
+    kv_save_debounce_ms: u64,
 }
 
 fn lock_sessions<'a>(
@@ -168,6 +181,9 @@ struct Config {
     offload_kqv: bool,
     /// Lock the model in RAM (P2; CPU-side knob).
     mlock: bool,
+    /// Minimum seconds between per-turn KV saves of one session
+    /// (0 = never save per turn; the restore path then replays).
+    kv_save_interval_secs: u64,
     frontend: Option<PathBuf>,
     data_dir: PathBuf,
     help: bool,
@@ -188,6 +204,7 @@ impl Default for Config {
             kv_type: rpchat_core::KvType::F16,
             offload_kqv: true,
             mlock: false,
+            kv_save_interval_secs: 60,
             frontend: None,
             data_dir: PathBuf::from("app-data"),
             help: false,
@@ -198,9 +215,11 @@ impl Default for Config {
 fn usage() -> &'static str {
     "usage: rpchat-server --model PATH [--port N] [--host ADDR] [--ctx N] [--threads N] [--gpu-layers N] \
 [--batch N] [--ubatch N] [--flash-attn auto|on|off] [--kv-type f16|q8_0|f32] [--offload-kqv true|false] \
-[--mlock true|false] [--frontend DIR] [--data-dir DIR]\n\
+[--mlock true|false] [--kv-save-interval-secs N] [--frontend DIR] [--data-dir DIR]\n\
      \x20 defaults: --port 8787 --host 127.0.0.1 --ctx 16384 --threads 0 (core default) --gpu-layers 0 (CPU) \
---batch 0 --ubatch 0 (core defaults) --flash-attn auto --kv-type f16 --offload-kqv true --mlock false --data-dir ./app-data\n\
+--batch 0 --ubatch 0 (core defaults) --flash-attn auto --kv-type f16 --offload-kqv true --mlock false \
+--kv-save-interval-secs 60 --data-dir ./app-data\n\
+     \x20 --kv-save-interval-secs 0 disables per-turn KV saves (history replays on restart)\n\
      \x20 --gpu-layers only offloads in a --features vulkan build (see /api/health)\n\
      \x20 --frontend defaults to a cwd/exe-relative search for app/frontend (see source docs)"
 }
@@ -296,6 +315,12 @@ fn parse_args(args: &[String]) -> Result<Config, String> {
             "--mlock" => {
                 let v = take(&inline_val, flag, args, &mut i)?;
                 cfg.mlock = parse_bool(&v, "--mlock")?;
+            }
+            "--kv-save-interval-secs" => {
+                let v = take(&inline_val, flag, args, &mut i)?;
+                cfg.kv_save_interval_secs = v
+                    .parse()
+                    .map_err(|_| format!("invalid --kv-save-interval-secs value: {v}"))?;
             }
             other => return Err(format!("unknown argument: {other}")),
         }
@@ -507,7 +532,10 @@ struct StoredSession {
 
 /// Server-side session: history + character are the persisted truth,
 /// `core` is the lazily rebuilt KV/session cache (None until the first
-/// generation after startup/import/create, and after reset).
+/// generation after startup/import/create, after reset, or after the
+/// LRU-1 policy evicted it for another session), `last_kv_save_ms` is
+/// the last time this session's KV blob was written (0 = never; the
+/// save itself is debounced, see [`kv_save_due`]).
 struct SessionEntry {
     id: String,
     character: CharacterCard,
@@ -515,6 +543,36 @@ struct SessionEntry {
     sampler: SamplerWire,
     updated_ms: u64,
     core: Option<Session<'static>>,
+    last_kv_save_ms: u64,
+}
+
+/// Drop cached cores except the `keep` session's own (LRU-1 policy): at
+/// most one `LlamaContext` stays resident process-wide, so N touched
+/// sessions cannot pin N multi-GB KV caches. Generic over the map value
+/// and its core slot so the policy is unit-testable without a model.
+fn evict_cores_except<K, V, T>(
+    map: &mut HashMap<K, V>,
+    keep: &K,
+    mut core_slot: impl FnMut(&mut V) -> &mut Option<T>,
+) -> usize
+where
+    K: Eq + std::hash::Hash,
+{
+    let mut evicted = 0;
+    for (id, value) in map.iter_mut() {
+        if id == keep {
+            continue;
+        }
+        if core_slot(value).take().is_some() {
+            evicted += 1;
+        }
+    }
+    evicted
+}
+
+/// [`evict_cores_except`] for the session map.
+fn evict_other_cores(map: &mut HashMap<String, SessionEntry>, keep: &str) -> usize {
+    evict_cores_except(map, &keep.to_string(), |entry| &mut entry.core)
 }
 
 /// Render a character card to the session system prompt. Simple and
@@ -728,6 +786,22 @@ fn remove_kv_state(data_dir: &Path, id: &str) {
     remove_file_quiet(&kv_meta_path(data_dir, id));
 }
 
+/// Minimum gap between per-turn KV saves for one session. A save rewrites
+/// the whole cached prefix (hundreds of MB near the context limit), so
+/// doing it after every turn is wasteful; a stale blob is safe because
+/// restore verifies the sidecar hash against the loaded history.
+const KV_SAVE_DEBOUNCE_MS: u64 = 60_000;
+
+/// Whether a per-turn KV save is due: never saved yet, or the debounce
+/// window elapsed. `debounce_ms == 0` disables per-turn saves entirely
+/// (`--kv-save-interval-secs 0`); the next restore then just replays.
+fn kv_save_due(last_saved_ms: u64, now_ms: u64, debounce_ms: u64) -> bool {
+    if debounce_ms == 0 {
+        return false;
+    }
+    last_saved_ms == 0 || now_ms.saturating_sub(last_saved_ms) >= debounce_ms
+}
+
 /// Persist the KV prefix of `core` plus its sidecar. Best effort: a failed
 /// save logs a warning and removes a half-written pair; the chat turn
 /// itself already succeeded.
@@ -921,6 +995,7 @@ fn load_sessions(dir: &Path) -> HashMap<String, SessionEntry> {
                         sampler: stored.sampler,
                         updated_ms: stored.updated_ms,
                         core: None, // rebuilt lazily on first generation
+                        last_kv_save_ms: 0,
                     },
                 );
             }
@@ -1232,11 +1307,12 @@ fn run_generation(
     session_id: &str,
     kind: GenKind,
     sampler_input: Option<SamplerInput>,
+    kv_save_debounce_ms: u64,
     token_tx: Sender<GenEvent>,
 ) -> Result<(String, GenStats), String> {
     let mut entry = {
         let mut map = lock_sessions(&sessions);
-        match map.remove(session_id) {
+        let entry = match map.remove(session_id) {
             Some(e) => e,
             None => match &kind {
                 GenKind::Chat {
@@ -1248,12 +1324,20 @@ fn run_generation(
                     sampler: SamplerWire::default(),
                     updated_ms: now_millis(),
                     core: None,
+                    last_kv_save_ms: 0,
                 },
                 GenKind::Regenerate | GenKind::Continue => {
                     return Err("unknown session_id".to_string())
                 }
             },
-        }
+        };
+        // LRU-1: this turn's session is the only one allowed to keep a
+        // core. The active entry just left the map, so nothing here can
+        // be mid-generation (the gate serializes decodes); every other
+        // core is dropped and lazily rebuilt from its persisted history
+        // (KV blob or replay) on its next turn.
+        evict_other_cores(&mut map, session_id);
+        entry
     };
 
     let result = (|| -> Result<(String, GenStats), String> {
@@ -1310,8 +1394,15 @@ fn run_generation(
         entry.history = history_from_core(&core);
         if result.is_ok() {
             // Persist the post-turn KV prefix so a restarted server resumes
-            // instead of replaying the whole history (E3).
-            save_kv_state(&data_dir, &entry.id, &core);
+            // instead of replaying the whole history (E3). Debounced: the
+            // blob is large, so it is rewritten at most once per interval
+            // per session; a stale blob is verified-and-discarded on
+            // restore, so skipping is safe.
+            let now = now_millis();
+            if kv_save_due(entry.last_kv_save_ms, now, kv_save_debounce_ms) {
+                save_kv_state(&data_dir, &entry.id, &core);
+                entry.last_kv_save_ms = now;
+            }
         }
         entry.core = Some(core);
         entry.updated_ms = now_millis();
@@ -1324,7 +1415,13 @@ fn run_generation(
         result.map_err(|e| e.to_string())
     })();
 
-    lock_sessions(&sessions).insert(session_id.to_string(), entry);
+    {
+        let mut map = lock_sessions(&sessions);
+        // Keep the LRU-1 invariant even if a future path forgets the
+        // start-of-turn eviction.
+        evict_other_cores(&mut map, session_id);
+        map.insert(session_id.to_string(), entry);
+    }
     result
 }
 
@@ -1504,6 +1601,7 @@ fn create_entry(
         sampler: SamplerWire::default(),
         updated_ms: now_millis(),
         core: None,
+        last_kv_save_ms: 0,
     };
     entry.history.retain(|m| m.role != "system");
     map.insert(id.clone(), entry);
@@ -1605,6 +1703,7 @@ async fn chat(
     let engine = state.engine;
     let sessions = state.sessions.clone();
     let data_dir = state.data_dir.clone();
+    let kv_save_debounce_ms = state.kv_save_debounce_ms;
     let sid_for_work = session_id.clone();
     let sse = spawn_generation(&state, session_id, move |token_tx| {
         run_generation(
@@ -1618,6 +1717,7 @@ async fn chat(
                 worldinfo_texts,
             },
             sampler_input,
+            kv_save_debounce_ms,
             token_tx,
         )
     });
@@ -1636,6 +1736,7 @@ async fn gen_action(
     let engine = state.engine;
     let sessions = state.sessions.clone();
     let data_dir = state.data_dir.clone();
+    let kv_save_debounce_ms = state.kv_save_debounce_ms;
     let sampler_input = req.sampler;
     let sid_for_work = session_id.clone();
     if matches!(&kind, GenKind::Regenerate) {
@@ -1651,6 +1752,7 @@ async fn gen_action(
             &sid_for_work,
             kind,
             sampler_input,
+            kv_save_debounce_ms,
             token_tx,
         )
     });
@@ -1819,6 +1921,7 @@ async fn main() {
         gate: Arc::new(TokioMutex::new(())),
         id_counter: Arc::new(AtomicU64::new(0)),
         ready: ready.clone(),
+        kv_save_debounce_ms: cfg.kv_save_interval_secs.saturating_mul(1000),
     };
     // Captured before `state` moves into the router; used by the warmup task.
     let warm_gate = state.gate.clone();
@@ -1919,6 +2022,49 @@ mod tests {
     }
 
     #[test]
+    fn evict_cores_keeps_only_the_active_session() {
+        let mut map: HashMap<String, Option<u32>> = HashMap::new();
+        map.insert("a".into(), Some(1));
+        map.insert("b".into(), Some(2));
+        map.insert("c".into(), None);
+        let evicted = evict_cores_except(&mut map, &"b".to_string(), |slot| slot);
+        assert_eq!(evicted, 1);
+        assert_eq!(map["a"], None);
+        assert_eq!(map["b"], Some(2));
+        assert_eq!(map["c"], None);
+        // A keep id that is not present evicts every cached core.
+        let evicted = evict_cores_except(&mut map, &"zzz".to_string(), |slot| slot);
+        assert_eq!(evicted, 1);
+        assert!(map.values().all(Option::is_none));
+        // Empty map: nothing to do.
+        let mut empty: HashMap<String, Option<u32>> = HashMap::new();
+        assert_eq!(evict_cores_except(&mut empty, &"x".to_string(), |slot| slot), 0);
+    }
+
+    #[test]
+    fn kv_save_debounce_policy() {
+        // Never saved: the first successful turn saves.
+        assert!(kv_save_due(0, 1_000, KV_SAVE_DEBOUNCE_MS));
+        // Inside the window: skipped.
+        assert!(!kv_save_due(
+            1_000,
+            1_000 + KV_SAVE_DEBOUNCE_MS - 1,
+            KV_SAVE_DEBOUNCE_MS
+        ));
+        // At/after the window: due again.
+        assert!(kv_save_due(
+            1_000,
+            1_000 + KV_SAVE_DEBOUNCE_MS,
+            KV_SAVE_DEBOUNCE_MS
+        ));
+        assert!(kv_save_due(1_000, 999_999, KV_SAVE_DEBOUNCE_MS));
+        // A backwards clock is never due (only the first save is special).
+        assert!(!kv_save_due(5_000, 1_000, KV_SAVE_DEBOUNCE_MS));
+        // 0 disables per-turn saves entirely, even the first.
+        assert!(!kv_save_due(0, 1_000, 0));
+    }
+
+    #[test]
     fn parse_args_defaults() {
         let cfg = parse_args(&["--model".into(), "m.gguf".into()]).unwrap();
         assert_eq!(cfg.model, Some(PathBuf::from("m.gguf")));
@@ -1927,6 +2073,7 @@ mod tests {
         assert_eq!(cfg.ctx, 16384);
         assert_eq!(cfg.threads, 0);
         assert_eq!(cfg.gpu_layers, 0);
+        assert_eq!(cfg.kv_save_interval_secs, 60);
         assert_eq!(cfg.data_dir, PathBuf::from("app-data"));
         assert!(!cfg.help);
     }
@@ -1938,6 +2085,7 @@ mod tests {
             "--port=9000".into(),
             "--ctx=4096".into(),
             "--gpu-layers=28".into(),
+            "--kv-save-interval-secs=5".into(),
             "--data-dir=data".into(),
         ])
         .unwrap();
@@ -1945,6 +2093,7 @@ mod tests {
         assert_eq!(cfg.port, 9000);
         assert_eq!(cfg.ctx, 4096);
         assert_eq!(cfg.gpu_layers, 28);
+        assert_eq!(cfg.kv_save_interval_secs, 5);
         assert_eq!(cfg.data_dir, PathBuf::from("data"));
         assert!(parse_args(&["--help".into()]).unwrap().help);
     }
