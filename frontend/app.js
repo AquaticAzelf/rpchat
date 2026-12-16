@@ -1738,6 +1738,62 @@ updateControls();
 messageInput.focus();
 
 // ------------------------------------------------- character AI helper
+function extractJson(text) {
+  let s = String(text || "").replace(/```(?:json)?/gi, "");
+  const start = s.indexOf("{");
+  if (start < 0) return null;
+  let depth = 0;
+  let inString = false;
+  let esc = false;
+  for (let i = start; i < s.length; i++) {
+    const ch = s[i];
+    if (inString) {
+      if (esc) esc = false;
+      else if (ch === "\\") esc = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === "{") depth++;
+    else if (ch === "}") {
+      depth--;
+      if (depth === 0) {
+        try {
+          return JSON.parse(s.slice(start, i + 1));
+        } catch (_) {
+          return null;
+        }
+      }
+    }
+  }
+  try {
+    return JSON.parse(s.slice(start) + "}");
+  } catch (_) {
+    return null;
+  }
+}
+
+async function generateOnce(prompt, system, maxTokens) {
+  const res = await fetch("/api/generate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      prompt,
+      system,
+      max_tokens: maxTokens,
+      sampler: Object.assign(readSampler(), { max_tokens: maxTokens }),
+    }),
+  });
+  if (res.status === 404 || res.status === 405) {
+    const err = new Error("AI drafting needs an updated server");
+    err.needsServer = true;
+    throw err;
+  }
+  if (!res.ok) throw new Error("HTTP " + res.status);
+  const data = await res.json();
+  return String(data.reply || "");
+}
+
 async function characterHelper(mode) {
   const note = $("characterHelperNote");
   const fields = {
@@ -1747,14 +1803,14 @@ async function characterHelper(mode) {
     first_message: $("charFirstMessage").value.trim(),
   };
   const system =
-    "You are a roleplay character designer. Reply with ONE JSON object only, keys: name, persona, setting, first_message. persona: 120-160 words covering who they are, how they speak, what they want, one contradiction, and one quoted example line of dialogue. setting: 2-3 concrete sentences. first_message: 3-5 sentences mixing action and dialogue that open the scene. No prose outside the JSON.";
+    "You are a roleplay character designer. Output raw JSON only - no markdown, no fences, no prose. Keys: name, persona, setting, first_message.";
   const steer = ($("characterSteer")?.value || "").trim();
   const steerLine = steer ? "\nDirection: " + steer : "";
   const anyField =
     fields.name || fields.persona || fields.setting || fields.first_message;
   const prompt =
     mode === "improve"
-      ? "Improve this roleplay character in the given direction. Keep its identity but make everything richer and more specific: deeper persona with an example line, a more concrete setting, a more alive first message." +
+      ? "Improve this roleplay character in the given direction. Keep its identity but make everything richer and more specific." +
         steerLine +
         "\nCurrent: " +
         JSON.stringify(fields)
@@ -1769,32 +1825,36 @@ async function characterHelper(mode) {
   note.hidden = false;
   note.textContent = "Drafting with the local model…";
   try {
-    const res = await fetch("/api/generate", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        prompt,
-        system,
-        max_tokens: 512,
-        sampler: Object.assign(readSampler(), { max_tokens: 512 }),
-      }),
-    });
-    if (res.status === 404 || res.status === 405) {
-      note.textContent = "AI drafting needs an updated server";
-      return;
+    let card = extractJson(await generateOnce(prompt, system, 384));
+    if (!card) {
+      note.textContent = "Draft came back malformed — retrying strictly…";
+      card = extractJson(
+        await generateOnce(
+          prompt + "\nReply with ONLY the JSON object, starting with { and ending with }.",
+          system,
+          384,
+        ),
+      );
     }
-    if (!res.ok) throw new Error("HTTP " + res.status);
-    const data = await res.json();
-    const match = String(data.reply || "").match(/\{[\s\S]*\}/);
-    if (!match) throw new Error("no JSON in reply");
-    const c = JSON.parse(match[0]);
+    if (!card) throw new Error("no JSON in reply");
+    // Second pass: critique and expand the draft - the practical stand-in
+    // for a thinking model, which this non-thinking GGUF cannot be.
+    note.textContent = "Refining the draft…";
+    const refine =
+      "Refine this roleplay character. Keep every fact. Rules: persona 120-160 words - who they are, how they speak, what they want, one contradiction, one quoted example line; setting 2-3 concrete sentences; first_message 3-5 sentences with action and dialogue. Reply with ONLY the JSON.\nDraft: " +
+      JSON.stringify(card);
+    const refined = extractJson(await generateOnce(refine, system, 512));
+    const c = refined || card;
     if (c.name) $("charName").value = c.name;
     if (c.persona) $("charPersona").value = c.persona;
     if (c.setting) $("charSetting").value = c.setting;
     if (c.first_message) $("charFirstMessage").value = c.first_message;
-    note.textContent = "Drafted — review, then Save.";
+    note.textContent = "Drafted and refined — review, then Save.";
   } catch (err) {
-    note.textContent = "Draft failed: " + (err && err.message ? err.message : err);
+    note.textContent =
+      err && err.needsServer
+        ? err.message
+        : "Draft failed: " + (err && err.message ? err.message : err);
   }
 }
 $("generateCharacterBtn").addEventListener("click", () => characterHelper("generate"));
