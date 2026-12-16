@@ -102,7 +102,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures_util::StreamExt;
-use rpchat_core::{ChatMsg, Engine, GenStats, SamplerParams, Session};
+use rpchat_core::{ChatMsg, Engine, EngineConfig, GenStats, SamplerParams, Session};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::mpsc::{channel, Sender};
@@ -150,6 +150,18 @@ struct Config {
     /// Layers to offload to GPU (E1). 0 = CPU only / core default.
     /// Only has an effect in a `--features vulkan` build.
     gpu_layers: u32,
+    /// 0 = core default (llama.cpp default 512).
+    batch: u32,
+    /// 0 = core default (llama.cpp default 512, clamped to batch).
+    ubatch: u32,
+    /// `auto` keeps llama.cpp's default; `on`/`off` force it (P2).
+    flash_attn: rpchat_core::FlashAttn,
+    /// `f16` (default), `q8_0` or `f32` KV cache type for K and V (P2).
+    kv_type: rpchat_core::KvType,
+    /// Offload KQV ops to GPU (P2; only meaningful with gpu layers).
+    offload_kqv: bool,
+    /// Lock the model in RAM (P2; CPU-side knob).
+    mlock: bool,
     frontend: Option<PathBuf>,
     data_dir: PathBuf,
     help: bool,
@@ -164,6 +176,12 @@ impl Default for Config {
             ctx: 16384,
             threads: 0,
             gpu_layers: 0,
+            batch: 0,
+            ubatch: 0,
+            flash_attn: rpchat_core::FlashAttn::Auto,
+            kv_type: rpchat_core::KvType::F16,
+            offload_kqv: true,
+            mlock: false,
             frontend: None,
             data_dir: PathBuf::from("app-data"),
             help: false,
@@ -172,10 +190,22 @@ impl Default for Config {
 }
 
 fn usage() -> &'static str {
-    "usage: rpchat-server --model PATH [--port N] [--host ADDR] [--ctx N] [--threads N] [--gpu-layers N] [--frontend DIR] [--data-dir DIR]\n\
-     \x20 defaults: --port 8787 --host 127.0.0.1 --ctx 16384 --threads 0 (core default) --gpu-layers 0 (CPU) --data-dir ./app-data\n\
+    "usage: rpchat-server --model PATH [--port N] [--host ADDR] [--ctx N] [--threads N] [--gpu-layers N] \
+[--batch N] [--ubatch N] [--flash-attn auto|on|off] [--kv-type f16|q8_0|f32] [--offload-kqv true|false] \
+[--mlock true|false] [--frontend DIR] [--data-dir DIR]\n\
+     \x20 defaults: --port 8787 --host 127.0.0.1 --ctx 16384 --threads 0 (core default) --gpu-layers 0 (CPU) \
+--batch 0 --ubatch 0 (core defaults) --flash-attn auto --kv-type f16 --offload-kqv true --mlock false --data-dir ./app-data\n\
      \x20 --gpu-layers only offloads in a --features vulkan build (see /api/health)\n\
      \x20 --frontend defaults to a cwd/exe-relative search for app/frontend (see source docs)"
+}
+
+/// Parse a boolean CLI value (`true|false|1|0|yes|no`).
+fn parse_bool(value: &str, name: &str) -> Result<bool, String> {
+    match value {
+        "true" | "1" | "yes" => Ok(true),
+        "false" | "0" | "no" => Ok(false),
+        _ => Err(format!("{name} must be true or false")),
+    }
 }
 
 /// Parse CLI args (excluding argv[0]). Supports `--flag value` and
@@ -232,6 +262,34 @@ fn parse_args(args: &[String]) -> Result<Config, String> {
                 cfg.gpu_layers = v
                     .parse()
                     .map_err(|_| format!("invalid --gpu-layers value: {v}"))?;
+            }
+            "--batch" => {
+                let v = take(&inline_val, flag, args, &mut i)?;
+                cfg.batch = v
+                    .parse()
+                    .map_err(|_| format!("invalid --batch value: {v}"))?;
+            }
+            "--ubatch" => {
+                let v = take(&inline_val, flag, args, &mut i)?;
+                cfg.ubatch = v
+                    .parse()
+                    .map_err(|_| format!("invalid --ubatch value: {v}"))?;
+            }
+            "--flash-attn" => {
+                let v = take(&inline_val, flag, args, &mut i)?;
+                cfg.flash_attn = rpchat_core::FlashAttn::parse(&v)?;
+            }
+            "--kv-type" => {
+                let v = take(&inline_val, flag, args, &mut i)?;
+                cfg.kv_type = rpchat_core::KvType::parse(&v)?;
+            }
+            "--offload-kqv" => {
+                let v = take(&inline_val, flag, args, &mut i)?;
+                cfg.offload_kqv = parse_bool(&v, "--offload-kqv")?;
+            }
+            "--mlock" => {
+                let v = take(&inline_val, flag, args, &mut i)?;
+                cfg.mlock = parse_bool(&v, "--mlock")?;
             }
             other => return Err(format!("unknown argument: {other}")),
         }
@@ -1684,7 +1742,20 @@ async fn main() {
     } else {
         Some(cfg.threads as i32)
     };
-    let engine = match Engine::load(&model_path, cfg.ctx, threads, cfg.gpu_layers) {
+    let engine_cfg = EngineConfig {
+        n_ctx: cfg.ctx,
+        n_threads: threads,
+        n_threads_batch: threads,
+        n_batch: cfg.batch,
+        n_ubatch: cfg.ubatch,
+        gpu_layers: cfg.gpu_layers,
+        flash_attn: cfg.flash_attn,
+        type_k: cfg.kv_type,
+        type_v: cfg.kv_type,
+        offload_kqv: cfg.offload_kqv,
+        use_mlock: cfg.mlock,
+    };
+    let engine = match Engine::load_with_config(&model_path, engine_cfg) {
         Ok(e) => e,
         Err(e) => {
             eprintln!("error: load model {}: {e}", model_path.display());

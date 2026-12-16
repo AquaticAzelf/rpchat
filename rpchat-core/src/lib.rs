@@ -61,6 +61,48 @@ use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
 use llama_cpp_2::vocab::LlamaVocab;
 
+/// Flash-attention policy for context creation (P2). `Auto` keeps
+/// llama.cpp's own default (-1: enable when the backend supports it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlashAttn {
+    Auto,
+    Enabled,
+    Disabled,
+}
+
+impl FlashAttn {
+    /// Parse `auto` / `on` / `off` (also accepts `true`/`false`).
+    pub fn parse(value: &str) -> std::result::Result<Self, String> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "on" | "true" | "1" => Ok(Self::Enabled),
+            "off" | "false" | "0" => Ok(Self::Disabled),
+            _ => Err(format!(
+                "invalid flash-attn {value:?} (want auto|on|off)"
+            )),
+        }
+    }
+}
+
+/// KV-cache element type (P2). Applied to both K and V.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KvType {
+    F16,
+    Q8_0,
+    F32,
+}
+
+impl KvType {
+    pub fn parse(value: &str) -> std::result::Result<Self, String> {
+        match value {
+            "f16" => Ok(Self::F16),
+            "q8_0" => Ok(Self::Q8_0),
+            "f32" => Ok(Self::F32),
+            _ => Err(format!("invalid kv-type {value:?} (want f16|q8_0|f32)")),
+        }
+    }
+}
+
 /// Context-size / threading / offload options taken at model load time.
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
@@ -71,9 +113,21 @@ pub struct EngineConfig {
     /// Max tokens per decode batch (prefill is chunked to this size).
     /// `0` is normalized to 512 at load.
     pub n_batch: u32,
+    /// Micro-batch (physical) size. `0` keeps llama.cpp's default (512);
+    /// clamped to `n_batch` when larger.
+    pub n_ubatch: u32,
     /// Layers to offload to GPU. `0` leaves llama.cpp's default (CPU-only
     /// builds offload nothing); only applied when > 0.
     pub gpu_layers: u32,
+    /// Flash-attention policy (P2).
+    pub flash_attn: FlashAttn,
+    /// KV cache type for K / V (P2).
+    pub type_k: KvType,
+    pub type_v: KvType,
+    /// Offload KQV ops to the GPU when layers are offloaded (P2).
+    pub offload_kqv: bool,
+    /// Lock the model in RAM (P2; CPU-side knob).
+    pub use_mlock: bool,
 }
 
 impl Default for EngineConfig {
@@ -83,7 +137,13 @@ impl Default for EngineConfig {
             n_threads: None,
             n_threads_batch: None,
             n_batch: 512,
+            n_ubatch: 0,
             gpu_layers: 0,
+            flash_attn: FlashAttn::Auto,
+            type_k: KvType::F16,
+            type_v: KvType::F16,
+            offload_kqv: true,
+            use_mlock: false,
         }
     }
 }
@@ -454,6 +514,7 @@ impl Engine {
                 n_threads_batch: n_threads,
                 n_batch: 512,
                 gpu_layers,
+                ..EngineConfig::default()
             },
         )
     }
@@ -468,6 +529,9 @@ impl Engine {
         }
         let backend = LlamaBackend::init().map_err(|e| EngineError(format!("backend init: {e}")))?;
         let mut model_params = LlamaModelParams::default().with_use_mmap(true);
+        if config.use_mlock {
+            model_params = model_params.with_use_mlock(true);
+        }
         if config.gpu_layers > 0 {
             model_params = model_params.with_n_gpu_layers(config.gpu_layers);
         }
@@ -495,10 +559,44 @@ impl Engine {
             .max(1)
     }
 
+    fn ubatch_cap(&self) -> u32 {
+        let ub = if self.config.n_ubatch == 0 {
+            512
+        } else {
+            self.config.n_ubatch
+        };
+        ub.min(self.batch_cap() as u32).max(1)
+    }
+
     fn new_context(&self) -> Result<LlamaContext<'_>> {
+        fn kv(t: KvType) -> llama_cpp_2::context::params::KvCacheType {
+            use llama_cpp_2::context::params::KvCacheType;
+            match t {
+                KvType::F16 => KvCacheType::F16,
+                KvType::Q8_0 => KvCacheType::Q8_0,
+                KvType::F32 => KvCacheType::F32,
+            }
+        }
         let mut ctx_params = LlamaContextParams::default()
             .with_n_ctx(NonZeroU32::new(self.config.n_ctx))
-            .with_n_batch(self.batch_cap() as u32);
+            .with_n_batch(self.batch_cap() as u32)
+            .with_n_ubatch(self.ubatch_cap())
+            .with_type_k(kv(self.config.type_k))
+            .with_type_v(kv(self.config.type_v))
+            .with_offload_kqv(self.config.offload_kqv);
+        match self.config.flash_attn {
+            FlashAttn::Auto => {} // llama.cpp default is LLAMA_FLASH_ATTN_TYPE_AUTO
+            FlashAttn::Enabled => {
+                ctx_params = ctx_params.with_flash_attention_policy(
+                    llama_cpp_sys_2::LLAMA_FLASH_ATTN_TYPE_ENABLED,
+                )
+            }
+            FlashAttn::Disabled => {
+                ctx_params = ctx_params.with_flash_attention_policy(
+                    llama_cpp_sys_2::LLAMA_FLASH_ATTN_TYPE_DISABLED,
+                )
+            }
+        }
         if let Some(n) = self.config.n_threads {
             ctx_params = ctx_params.with_n_threads(n);
         }
