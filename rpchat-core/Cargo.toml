@@ -1,0 +1,24 @@
+[package]
+name = "rpchat-core"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "rpchat-test"
+path = "src/main.rs"
+
+[dependencies]
+# Phase-2 spike binding pick (see app-phase2-report.md): llama-cpp-2 first.
+# default-features=false drops upstream defaults (openmp, common, shared-stdcxx);
+# "common" would build llama.cpp's common/tools support (curl etc.) that the
+# stripped-engine design explicitly removes. "static-stdcxx" keeps the C++
+# runtime statically linked so the binary does not need a libstdc++ DLL under
+# windows-gnu. Feature set may be amended if the portable MinGW build demands
+# it; every change is recorded in the phase-2 report.
+llama-cpp-2 = { version = "0.1.161", default-features = false, features = ["static-stdcxx"] }
+# Direct dependency (in addition to the transitive one via llama-cpp-2) so
+# this crate's build.rs receives DEP_LLAMA_GGML_CMAKE_DIR and is ordered
+# after the sys crate's build script. See build.rs for why both matter.
+# default-features=false adds nothing here (features are unified across the
+# graph; llama-cpp-2's dependency edge already enables sys defaults).
+llama-cpp-sys-2 = { version = "0.1.161", default-features = false }
