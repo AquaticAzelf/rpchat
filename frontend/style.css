@@ -1730,3 +1730,22 @@ body.reduce-motion *::after {
   animation: none !important;
   transition: none !important;
 }
+
+/* ------------------------------------- character helper (steer + actions) */
+
+.character-helper {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 8px;
+  align-items: center;
+  margin-top: 4px;
+}
+
+.character-helper .text-input {
+  flex: 1 1 100%;
+}
+
+.character-helper .hint {
+  flex: 1 1 100%;
+  margin: 0;
+}
