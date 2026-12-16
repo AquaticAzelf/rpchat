@@ -145,6 +145,9 @@ struct AppState {
     /// Minimum gap between per-turn KV blob saves per session (ms; 0
     /// disables them). See `--kv-save-interval-secs`.
     kv_save_debounce_ms: u64,
+    /// Operator explicitly opted into a non-loopback bind; disables the
+    /// Host-header guard.
+    allow_remote: bool,
 }
 
 fn lock_sessions<'a>(
@@ -189,6 +192,9 @@ struct Config {
     kv_save_interval_secs: u64,
     frontend: Option<PathBuf>,
     data_dir: PathBuf,
+    /// Explicit opt-in to bind a non-loopback address (the API has no
+    /// authentication). Also disables the Host-header guard.
+    allow_remote: bool,
     help: bool,
 }
 
@@ -210,18 +216,20 @@ impl Default for Config {
             kv_save_interval_secs: 60,
             frontend: None,
             data_dir: PathBuf::from("app-data"),
+            allow_remote: false,
             help: false,
         }
     }
 }
 
 fn usage() -> &'static str {
-    "usage: rpchat-server --model PATH [--port N] [--host ADDR] [--ctx N] [--threads N] [--gpu-layers N] \
+    "usage: rpchat-server --model PATH [--port N] [--host ADDR] [--allow-remote] [--ctx N] [--threads N] [--gpu-layers N] \
 [--batch N] [--ubatch N] [--flash-attn auto|on|off] [--kv-type f16|q8_0|f32] [--offload-kqv true|false] \
 [--mlock true|false] [--kv-save-interval-secs N] [--frontend DIR] [--data-dir DIR]\n\
      \x20 defaults: --port 8787 --host 127.0.0.1 --ctx 16384 --threads 0 (core default) --gpu-layers 0 (CPU) \
 --batch 0 --ubatch 0 (core defaults) --flash-attn auto --kv-type f16 --offload-kqv true --mlock false \
 --kv-save-interval-secs 60 --data-dir ./app-data\n\
+     \x20 --host is loopback-only unless --allow-remote is passed (the API has no auth)\n\
      \x20 --kv-save-interval-secs 0 disables per-turn KV saves (history replays on restart)\n\
      \x20 --gpu-layers only offloads in a --features vulkan build (see /api/health)\n\
      \x20 --frontend defaults to a cwd/exe-relative search for app/frontend (see source docs)"
@@ -271,6 +279,7 @@ fn parse_args(args: &[String]) -> Result<Config, String> {
                 cfg.data_dir = PathBuf::from(take(&inline_val, flag, args, &mut i)?)
             }
             "--host" => cfg.host = take(&inline_val, flag, args, &mut i)?,
+            "--allow-remote" => cfg.allow_remote = true,
             "--port" => {
                 let v = take(&inline_val, flag, args, &mut i)?;
                 cfg.port = v.parse().map_err(|_| format!("invalid --port value: {v}"))?;
@@ -330,6 +339,67 @@ fn parse_args(args: &[String]) -> Result<Config, String> {
         i += 1;
     }
     Ok(cfg)
+}
+
+// ------------------------------------------------------- host guard
+
+/// True for loopback bind/host names: `localhost`, or any loopback IP
+/// (`127.0.0.0/8`, `::1`), with optional brackets around an IPv6 literal.
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim();
+    let h = h
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(h);
+    if h.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    h.parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+/// Host part of a `Host` header value: strips a numeric port and the
+/// brackets of an IPv6 literal. Pure so the guard is testable.
+fn host_header_name(value: &str) -> &str {
+    let v = value.trim();
+    if let Some(rest) = v.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or(rest);
+    }
+    // More than one colon without brackets: a bare IPv6 literal, no port.
+    if v.matches(':').count() > 1 {
+        return v;
+    }
+    match v.rsplit_once(':') {
+        Some((h, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => h,
+        _ => v,
+    }
+}
+
+/// DNS-rebinding guard for the default loopback-only bind: reject requests
+/// whose `Host` header is not a loopback name (a browser tricked into
+/// resolving an attacker name to 127.0.0.1 still sends that name). A
+/// missing Host header is allowed: HTTP/1.1 clients always send one, and
+/// there is no rebinding without one.
+async fn loopback_host_guard(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let allowed = req
+        .headers()
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| is_loopback_host(host_header_name(v)))
+        .unwrap_or(true);
+    if allowed {
+        next.run(req).await
+    } else {
+        err_response(
+            StatusCode::FORBIDDEN,
+            "non-loopback Host header rejected (bind loopback or pass --allow-remote)",
+        )
+        .into_response()
+    }
 }
 
 // ------------------------------------------------------- frontend dir
@@ -680,6 +750,13 @@ fn validate_id(id: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+/// Validate a client-supplied session id at an API boundary: session ids
+/// are map keys AND filenames, so they must be one safe path component
+/// (same rule as character ids). Maps the error to a 400 response.
+fn validate_session_id(id: &str) -> Result<String, (StatusCode, Json<Value>)> {
+    validate_id(id).map_err(|e| err_response(StatusCode::BAD_REQUEST, e))
+}
+
 /// Filename stem for a (possibly server-generated) id. Validated and
 /// generated ids pass through unchanged; anything else is mangled to
 /// `-`s so a hostile id can never escape the data dir.
@@ -890,16 +967,33 @@ fn write_json_atomic(path: &Path, value: &Value) -> Result<(), String> {
     }
     let tmp = path.with_extension("json.tmp");
     let body = serde_json::to_string_pretty(value).map_err(|e| e.to_string())? + "\n";
-    std::fs::write(&tmp, body).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    // Windows rename does not replace an existing destination reliably
-    // across std versions; remove first (local single-process server).
-    if path.exists() {
-        std::fs::remove_file(path).map_err(|e| format!("replace {}: {e}", path.display()))?;
+    {
+        use std::io::Write;
+        let mut file =
+            std::fs::File::create(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
+        file.write_all(body.as_bytes())
+            .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        // fsync the temp file before the rename: a crash after the rename
+        // must not leave the destination pointing at unflushed contents.
+        file.sync_all()
+            .map_err(|e| format!("sync {}: {e}", tmp.display()))?;
     }
+    // Rename over the destination: atomic replace on Windows
+    // (MoveFileEx with REPLACE_EXISTING, which std uses) and on Unix, so
+    // there is no crash window where the destination is missing.
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         format!("rename {} -> {}: {e}", tmp.display(), path.display())
-    })
+    })?;
+    // Best effort: persist the directory entry too (no-op on Windows,
+    // where the rename itself is durable enough for this local cache).
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
 }
 
 fn persist_character(data_dir: &Path, character: &CharacterCard) -> Result<(), String> {
@@ -1665,6 +1759,7 @@ async fn delete_session_path(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let id = validate_session_id(&id)?;
     if remove_session(&state, &id) {
         Ok(Json(json!({ "ok": true, "session_id": id })))
     } else {
@@ -1679,8 +1774,9 @@ async fn delete_session_body(
     if req.session_id.trim().is_empty() {
         return Err(err_response(StatusCode::BAD_REQUEST, "session_id must not be empty"));
     }
-    if remove_session(&state, &req.session_id) {
-        Ok(Json(json!({ "ok": true, "session_id": req.session_id })))
+    let session_id = validate_session_id(&req.session_id)?;
+    if remove_session(&state, &session_id) {
+        Ok(Json(json!({ "ok": true, "session_id": session_id })))
     } else {
         Err(err_response(StatusCode::NOT_FOUND, "unknown session_id"))
     }
@@ -1694,7 +1790,7 @@ async fn chat(
         return Err(err_response(StatusCode::BAD_REQUEST, "message must not be empty"));
     }
     let session_id = match req.session_id.as_deref().map(str::trim) {
-        Some(s) if !s.is_empty() => s.to_string(),
+        Some(s) if !s.is_empty() => validate_session_id(s)?,
         _ => {
             let counter = state.id_counter.fetch_add(1, Ordering::Relaxed);
             make_session_id(now_nanos(), std::process::id(), counter)
@@ -1742,6 +1838,7 @@ async fn gen_action(
     if session_id.is_empty() {
         return Err(err_response(StatusCode::BAD_REQUEST, "session_id must not be empty"));
     }
+    let session_id = validate_session_id(&session_id)?;
     let engine = state
         .engine
         .expect("engine is always present when serving generation routes");
@@ -1813,13 +1910,14 @@ async fn truncate_chat(
     if req.session_id.trim().is_empty() {
         return Err(err_response(StatusCode::BAD_REQUEST, "session_id must not be empty"));
     }
+    let session_id = validate_session_id(&req.session_id)?;
     // Same discipline as generation: take the entry out of the map, then
     // run the CPU-bound KV replay on the blocking pool under the
     // generation gate. Holding the sessions mutex through the replay (or
     // racing a decode) would stall every other request.
     let mut entry = {
         let mut map = lock_sessions(&state.sessions);
-        match map.remove(&req.session_id) {
+        match map.remove(&session_id) {
             Some(e) => e,
             None => return Err(err_response(StatusCode::NOT_FOUND, "unknown session_id")),
         }
@@ -1856,7 +1954,7 @@ async fn truncate_chat(
         }
     };
     let messages = finish_truncate(&state.data_dir, &mut entry);
-    lock_sessions(&state.sessions).insert(req.session_id.clone(), entry);
+    lock_sessions(&state.sessions).insert(session_id, entry);
     Ok(Json(json!({ "messages": messages })))
 }
 
@@ -1867,20 +1965,21 @@ async fn reset_session(
     if req.session_id.trim().is_empty() {
         return Err(err_response(StatusCode::BAD_REQUEST, "session_id must not be empty"));
     }
+    let session_id = validate_session_id(&req.session_id)?;
     let mut map = lock_sessions(&state.sessions);
-    match map.get_mut(&req.session_id) {
+    match map.get_mut(&session_id) {
         Some(entry) => {
             entry.history.clear();
             // Dropping core also drops any per-turn (world-info augmented)
             // system it stored; the next turn lazily rebuilds from the
             // stored character card + empty history.
             entry.core = None;
-            remove_kv_state(&state.data_dir, &req.session_id);
+            remove_kv_state(&state.data_dir, &session_id);
             entry.updated_ms = now_millis();
             if let Err(e) = persist_session(&state.data_dir, entry) {
                 eprintln!("warning: persist session {}: {e}", entry.id);
             }
-            Ok(Json(json!({ "ok": true, "session_id": req.session_id })))
+            Ok(Json(json!({ "ok": true, "session_id": session_id })))
         }
         None => Err(err_response(StatusCode::NOT_FOUND, "unknown session_id")),
     }
@@ -1892,7 +1991,7 @@ async fn reset_session(
 /// fallback. Extracted so tests can drive it with `tower::ServiceExt::
 /// oneshot` (no socket needed).
 fn build_router(state: AppState, frontend_dir: PathBuf) -> Router {
-    Router::new()
+    let app = Router::new()
         .route("/api/health", get(health))
         .route("/api/characters", get(list_characters).post(upsert_character))
         .route("/api/characters/{id}", delete(delete_character))
@@ -1908,8 +2007,15 @@ fn build_router(state: AppState, frontend_dir: PathBuf) -> Router {
         .route("/api/chat/continue", post(continue_chat))
         .route("/api/chat/truncate", post(truncate_chat))
         .route("/api/reset", post(reset_session))
-        .fallback_service(ServeDir::new(frontend_dir).append_index_html_on_directories(true))
-        .with_state(state)
+        .fallback_service(ServeDir::new(frontend_dir).append_index_html_on_directories(true));
+    let app = if state.allow_remote {
+        app
+    } else {
+        // Default bind is loopback-only: refuse foreign Host headers so a
+        // DNS-rebinding page cannot drive the unauthenticated API.
+        app.layer(axum::middleware::from_fn(loopback_host_guard))
+    };
+    app.with_state(state)
 }
 
 #[tokio::main(flavor = "multi_thread")]
@@ -1933,6 +2039,21 @@ async fn main() {
     if cfg.ctx == 0 {
         eprintln!("error: --ctx must be > 0");
         std::process::exit(2);
+    }
+    if !is_loopback_host(&cfg.host) {
+        if !cfg.allow_remote {
+            eprintln!(
+                "error: --host {} is not loopback and the API has no authentication; \
+pass --allow-remote to bind anyway",
+                cfg.host
+            );
+            std::process::exit(2);
+        }
+        eprintln!(
+            "warning: binding {} (non-loopback): the API has NO authentication - \
+anyone who can reach this port can read and modify your sessions",
+            cfg.host
+        );
     }
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -1998,6 +2119,7 @@ async fn main() {
         id_counter: Arc::new(AtomicU64::new(0)),
         ready: ready.clone(),
         kv_save_debounce_ms: cfg.kv_save_interval_secs.saturating_mul(1000),
+        allow_remote: cfg.allow_remote,
     };
     // Captured before `state` moves into the router; used by the warmup task.
     let warm_gate = state.gate.clone();
@@ -2107,6 +2229,7 @@ mod tests {
             id_counter: Arc::new(AtomicU64::new(0)),
             ready: Arc::new(AtomicBool::new(false)),
             kv_save_debounce_ms: KV_SAVE_DEBOUNCE_MS,
+            allow_remote: false,
         };
         (state, dir)
     }
@@ -2145,6 +2268,18 @@ mod tests {
             serde_json::from_slice(&bytes).unwrap_or(Value::Null)
         };
         (status, value)
+    }
+
+    /// GET with an explicit `Host` header (for the rebinding guard test).
+    async fn send_host(app: &Router, uri: &str, host: &str) -> StatusCode {
+        use tower::ServiceExt;
+        let req = axum::http::Request::builder()
+            .method("GET")
+            .uri(uri)
+            .header("host", host)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        app.clone().oneshot(req).await.unwrap().status()
     }
 
     #[test]
@@ -2257,6 +2392,7 @@ mod tests {
         assert_eq!(cfg.threads, 0);
         assert_eq!(cfg.gpu_layers, 0);
         assert_eq!(cfg.kv_save_interval_secs, 60);
+        assert!(!cfg.allow_remote);
         assert_eq!(cfg.data_dir, PathBuf::from("app-data"));
         assert!(!cfg.help);
     }
@@ -2269,6 +2405,7 @@ mod tests {
             "--ctx=4096".into(),
             "--gpu-layers=28".into(),
             "--kv-save-interval-secs=5".into(),
+            "--allow-remote".into(),
             "--data-dir=data".into(),
         ])
         .unwrap();
@@ -2277,6 +2414,7 @@ mod tests {
         assert_eq!(cfg.ctx, 4096);
         assert_eq!(cfg.gpu_layers, 28);
         assert_eq!(cfg.kv_save_interval_secs, 5);
+        assert!(cfg.allow_remote);
         assert_eq!(cfg.data_dir, PathBuf::from("data"));
         assert!(parse_args(&["--help".into()]).unwrap().help);
     }
@@ -2825,6 +2963,127 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn http_rejects_hostile_session_ids() {
+        let (app, dir) = test_router("hostile-ids");
+        for id in ["../evil", "a/b", "a\\b", "..", "a..b", "a\u{0007}b"] {
+            let (status, _) = send(
+                &app,
+                "POST",
+                "/api/chat/truncate",
+                Some(json!({"session_id": id, "keep_messages": 1})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "truncate {id:?}");
+            let (status, _) = send(
+                &app,
+                "POST",
+                "/api/reset",
+                Some(json!({"session_id": id})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "reset {id:?}");
+            let (status, _) = send(
+                &app,
+                "DELETE",
+                "/api/session",
+                Some(json!({"session_id": id})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "delete {id:?}");
+        }
+        // Client-supplied ids on /api/chat and the gen actions are
+        // validated before the engine is touched.
+        let (status, _) = send(
+            &app,
+            "POST",
+            "/api/chat",
+            Some(json!({"message": "hi", "session_id": "../evil"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = send(
+            &app,
+            "POST",
+            "/api/chat/regenerate",
+            Some(json!({"session_id": "a/b"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn http_rejects_non_loopback_host_header() {
+        let (app, dir) = test_router("host-guard");
+        for ok in ["localhost:8787", "127.0.0.1:8787", "[::1]:8787", "localhost"] {
+            assert_eq!(
+                send_host(&app, "/api/health", ok).await,
+                StatusCode::OK,
+                "host {ok}"
+            );
+        }
+        for bad in ["evil.example:8787", "192.168.1.5:8787", "0.0.0.0"] {
+            assert_eq!(
+                send_host(&app, "/api/health", bad).await,
+                StatusCode::FORBIDDEN,
+                "host {bad}"
+            );
+        }
+        // --allow-remote disables the guard (operator opted in).
+        let (mut state, dir2) = test_state("host-guard-remote");
+        state.allow_remote = true;
+        let app = build_router(state, dir2.join("frontend"));
+        assert_eq!(
+            send_host(&app, "/api/health", "evil.example:8787").await,
+            StatusCode::OK
+        );
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(dir2);
+    }
+
+    #[test]
+    fn loopback_host_and_host_header_parsing() {
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("127.1.2.3"));
+        assert!(is_loopback_host("::1"));
+        assert!(is_loopback_host("[::1]"));
+        assert!(is_loopback_host("localhost"));
+        assert!(is_loopback_host(" LocalHost "));
+        assert!(!is_loopback_host("0.0.0.0"));
+        assert!(!is_loopback_host("192.168.1.5"));
+        assert!(!is_loopback_host("example.com"));
+        assert!(!is_loopback_host(""));
+
+        assert_eq!(host_header_name("127.0.0.1:8787"), "127.0.0.1");
+        assert_eq!(host_header_name("localhost"), "localhost");
+        assert_eq!(host_header_name("localhost:80"), "localhost");
+        assert_eq!(host_header_name("[::1]:8787"), "::1");
+        assert_eq!(host_header_name("::1"), "::1");
+        assert_eq!(host_header_name("evil.example:8787"), "evil.example");
+        assert_eq!(host_header_name("[::1]"), "::1");
+        // A non-numeric suffix is not a port.
+        assert_eq!(host_header_name("host:abc"), "host:abc");
+    }
+
+    #[test]
+    fn write_json_atomic_replaces_in_place_and_cleans_tmp() {
+        let dir = test_dir("atomic");
+        let path = dir.join("sessions").join("x.json");
+        write_json_atomic(&path, &json!({"v": 1})).unwrap();
+        // Second write replaces the existing destination (no delete-first
+        // window) and leaves no temp file behind.
+        write_json_atomic(&path, &json!({"v": 2})).unwrap();
+        let back: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(back["v"], 2);
+        assert!(!path.with_extension("json.tmp").exists());
+        // Parent directories are created on demand.
+        let nested = dir.join("a").join("b").join("y.json");
+        write_json_atomic(&nested, &json!({"n": true})).unwrap();
+        assert!(nested.is_file());
         let _ = std::fs::remove_dir_all(dir);
     }
 }
