@@ -73,9 +73,11 @@
 //! session entry is out of the map, so reset/truncate/delete/get for it
 //! return 404 until the turn finishes (unchanged from phase 3b).
 //!
-//! Stop limitation: rpchat-core's generation loop has no cancel hook.
-//! Closing the SSE stream stops tokens reaching the browser but does NOT
-//! stop generation; the completed turn still commits (see phase-3b docs).
+//! Stop: closing the SSE stream (the frontend aborts the fetch) drops the
+//! receiver; the next token send fails, which sets a cooperative cancel
+//! flag that rpchat-core polls once per decode round. The turn then ends
+//! early and the partial reply is committed to history. The prefill of a
+//! prompt already being decoded is not interrupted mid-decode.
 //!
 //! Frontend dir resolution: `--frontend DIR` if given (must contain
 //! `index.html`); otherwise the first existing cwd/exe-relative candidate
@@ -1208,6 +1210,15 @@ fn history_from_core(core: &Session) -> Vec<StoredMessage> {
         .collect()
 }
 
+/// Record a failed token send (the SSE receiver is gone) by setting the
+/// cooperative cancel flag the core decode loop polls once per round.
+/// A successful send leaves the flag untouched.
+fn note_token_send<T>(send: Result<(), T>, cancel: &AtomicBool) {
+    if send.is_err() {
+        cancel.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Run one generation on the blocking pool. The session entry is taken
 /// out of the map for the duration (see module concurrency docs) and
 /// always put back, with history re-synced from the core session and
@@ -1254,7 +1265,20 @@ fn run_generation(
         );
         let sampler = resolve_sampler(sampler_input.as_ref(), &entry.sampler);
         let mut core = entry.core.take().expect("ensure_core populated core");
+        // Cooperative stop: the token callback sets this flag when the SSE
+        // client hung up (receiver dropped -> blocking_send fails); the
+        // core decode loop polls it once per round and ends the turn early,
+        // keeping the partial reply.
+        let cancel = Arc::new(AtomicBool::new(false));
         let tx = token_tx.clone();
+        let cancel_on_drop = cancel.clone();
+        let mut on_piece = move |piece: &str| {
+            note_token_send(
+                tx.blocking_send(GenEvent::Token(piece.to_string())),
+                &cancel_on_drop,
+            );
+        };
+        let cancel_flag = Some(cancel.as_ref());
         let result = match &kind {
             GenKind::Chat {
                 message,
@@ -1262,20 +1286,26 @@ fn run_generation(
                 ..
             } => {
                 let full_system = system_with_worldinfo(&base, worldinfo_texts);
-                core.chat_turn_with_system(message, Some(&full_system), &sampler, |piece| {
-                    let _ = tx.blocking_send(GenEvent::Token(piece.to_string()));
-                })
+                core.chat_turn_with_system(
+                    message,
+                    Some(&full_system),
+                    &sampler,
+                    cancel_flag,
+                    &mut on_piece,
+                )
             }
-            GenKind::Regenerate => {
-                core.regenerate_reply_with_system(Some(&base), &sampler, |piece| {
-                    let _ = tx.blocking_send(GenEvent::Token(piece.to_string()));
-                })
-            }
-            GenKind::Continue => {
-                core.continue_reply_with_system(Some(&base), &sampler, |piece| {
-                    let _ = tx.blocking_send(GenEvent::Token(piece.to_string()));
-                })
-            }
+            GenKind::Regenerate => core.regenerate_reply_with_system(
+                Some(&base),
+                &sampler,
+                cancel_flag,
+                &mut on_piece,
+            ),
+            GenKind::Continue => core.continue_reply_with_system(
+                Some(&base),
+                &sampler,
+                cancel_flag,
+                &mut on_piece,
+            ),
         };
         entry.history = history_from_core(&core);
         if result.is_ok() {
@@ -1312,6 +1342,11 @@ fn spawn_generation(
     let sid_for_task = session_id.clone();
     tokio::spawn(async move {
         let _gate = gate.lock().await;
+        // The client may have hung up while this request waited for the
+        // gate; do not start a decode nobody will read.
+        if tx.is_closed() {
+            return;
+        }
         let sid = sid_for_task;
         let block_tx = tx.clone();
         let joined = tokio::task::spawn_blocking(move || work(block_tx)).await;
@@ -1872,6 +1907,15 @@ mod tests {
             setting: String::new(),
             first_message: String::new(),
         }
+    }
+
+    #[test]
+    fn note_token_send_sets_cancel_only_on_failure() {
+        let flag = AtomicBool::new(false);
+        note_token_send(Ok::<(), ()>(()), &flag);
+        assert!(!flag.load(Ordering::Relaxed));
+        note_token_send(Err::<(), ()>(()), &flag);
+        assert!(flag.load(Ordering::Relaxed));
     }
 
     #[test]

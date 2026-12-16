@@ -40,6 +40,10 @@
 //!   prefix of the cached tokens ([`truncate_fast_len`]).
 //!   [`Session::load_history`] always rebuilds by feed-only replay
 //!   (render kept history, decode it, sample nothing).
+//! - Cooperative cancellation: the `*_with_system` turn entry points take
+//!   an optional `&AtomicBool` that the decode loop polls once per round
+//!   ([`is_cancelled`]); a set flag ends the turn early and keeps the
+//!   partial reply (the server sets it when the SSE client hangs up).
 //! - KV persistence (E3): [`Session::save_kv_state`] writes the cached
 //!   prefix via `llama_state_seq_save_file`; [`Session::load_kv_state`]
 //!   restores it (replacing the cache), and [`Session::set_history`]
@@ -57,6 +61,7 @@
 use std::fmt;
 use std::num::NonZeroU32;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use llama_cpp_2::context::params::LlamaContextParams;
@@ -873,6 +878,7 @@ impl Engine {
             prompt_len as i32,
             &mut batch,
             sampler,
+            None,
             on_token,
             batch_cap,
             &prompt_tokens,
@@ -988,7 +994,7 @@ impl<'engine> Session<'engine> {
         sampler: &SamplerParams,
         on_token: impl FnMut(&str),
     ) -> Result<(String, GenStats)> {
-        self.chat_turn_with_system(user_text, None, sampler, on_token)
+        self.chat_turn_with_system(user_text, None, sampler, None, on_token)
     }
 
     /// Like [`Self::chat_turn`] but with a per-turn system override:
@@ -996,17 +1002,23 @@ impl<'engine> Session<'engine> {
     /// as the new session system; `Some("")` means no system message),
     /// `None` keeps the stored system. A changed system fails the
     /// prefix check and rebuilds KV from scratch for this turn.
+    ///
+    /// `cancel` is a cooperative stop flag polled once per decode round
+    /// (see [`is_cancelled`]): setting it from another thread ends the
+    /// turn early and keeps the partial reply, like a max-tokens stop.
     pub fn chat_turn_with_system(
         &mut self,
         user_text: &str,
         system_override: Option<&str>,
         sampler: &SamplerParams,
+        cancel: Option<&AtomicBool>,
         mut on_token: impl FnMut(&str),
     ) -> Result<(String, GenStats)> {
         self.run_turn(
             system_override,
             TurnKind::NewUser(user_text),
             sampler,
+            cancel,
             &mut on_token,
         )
     }
@@ -1020,18 +1032,25 @@ impl<'engine> Session<'engine> {
         sampler: &SamplerParams,
         on_token: impl FnMut(&str),
     ) -> Result<(String, GenStats)> {
-        self.regenerate_reply_with_system(None, sampler, on_token)
+        self.regenerate_reply_with_system(None, sampler, None, on_token)
     }
 
     /// [`Self::regenerate_reply`] with a per-turn system override (see
-    /// [`Self::chat_turn_with_system`]).
+    /// [`Self::chat_turn_with_system`]) and optional cancel flag.
     pub fn regenerate_reply_with_system(
         &mut self,
         system_override: Option<&str>,
         sampler: &SamplerParams,
+        cancel: Option<&AtomicBool>,
         mut on_token: impl FnMut(&str),
     ) -> Result<(String, GenStats)> {
-        self.run_turn(system_override, TurnKind::Regenerate, sampler, &mut on_token)
+        self.run_turn(
+            system_override,
+            TurnKind::Regenerate,
+            sampler,
+            cancel,
+            &mut on_token,
+        )
     }
 
     /// Continue the trailing assistant message: the partial assistant
@@ -1047,18 +1066,25 @@ impl<'engine> Session<'engine> {
         sampler: &SamplerParams,
         on_token: impl FnMut(&str),
     ) -> Result<(String, GenStats)> {
-        self.continue_reply_with_system(None, sampler, on_token)
+        self.continue_reply_with_system(None, sampler, None, on_token)
     }
 
     /// [`Self::continue_reply`] with a per-turn system override (see
-    /// [`Self::chat_turn_with_system`]).
+    /// [`Self::chat_turn_with_system`]) and optional cancel flag.
     pub fn continue_reply_with_system(
         &mut self,
         system_override: Option<&str>,
         sampler: &SamplerParams,
+        cancel: Option<&AtomicBool>,
         mut on_token: impl FnMut(&str),
     ) -> Result<(String, GenStats)> {
-        self.run_turn(system_override, TurnKind::Continue, sampler, &mut on_token)
+        self.run_turn(
+            system_override,
+            TurnKind::Continue,
+            sampler,
+            cancel,
+            &mut on_token,
+        )
     }
 
     /// Replace the non-system history and rebuild KV by feed-only
@@ -1236,6 +1262,7 @@ impl<'engine> Session<'engine> {
         system_override: Option<&str>,
         kind: TurnKind<'_>,
         sampler: &SamplerParams,
+        cancel: Option<&AtomicBool>,
         on_token: &mut dyn FnMut(&str),
     ) -> Result<(String, GenStats)> {
         validate_sampler(sampler)?;
@@ -1344,6 +1371,7 @@ impl<'engine> Session<'engine> {
                 rendered_tokens.len() as i32,
                 &mut batch,
                 sampler,
+                cancel,
                 on_token,
                 batch_cap,
                 &rendered_tokens,
@@ -1489,12 +1517,24 @@ impl TextSink<'_, '_> {
     }
 }
 
+/// True when the optional cooperative cancel flag is set. Generation
+/// loops check this once per decode round; a set flag ends the turn early
+/// like a max-tokens stop (the partial reply is kept, nothing is rolled
+/// back). `None` (the default for the non-cancellable entry points) is
+/// never cancelled.
+pub fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+}
+
 /// Sampling loop. `batch` must hold the just-decoded chunk whose last
 /// token should be sampled from; `start_pos` is the position the next
 /// generated token will occupy; `window` is the token history the
 /// speculative n-gram lookup searches (the prompt; extended with every
 /// generated token). Streams pieces to `on_token` (with stop-string
 /// holdback) and returns the authoritative reply text.
+///
+/// `cancel` is polled at the top of every round: once set, the loop stops
+/// (the text produced so far is returned as a normal partial run).
 ///
 /// Speculative rounds (P2c, only when `sampler.speculative` is set,
 /// which `validate_sampler` restricts to greedy): the draft is decoded as
@@ -1509,6 +1549,7 @@ fn run_generation(
     start_pos: i32,
     batch: &mut LlamaBatch,
     sampler: &SamplerParams,
+    cancel: Option<&AtomicBool>,
     on_token: &mut dyn FnMut(&str),
     batch_cap: usize,
     window: &[LlamaToken],
@@ -1531,6 +1572,11 @@ fn run_generation(
     };
 
     while tokens.len() < sampler.max_tokens {
+        // Cooperative stop (client hung up / explicit cancel): end the
+        // turn like a max-tokens stop, keeping the partial reply.
+        if is_cancelled(cancel) {
+            break;
+        }
         // INVARIANT at round start: KV holds positions 0..n_cur and the
         // logits at `sample_idx` predict the token at position n_cur.
         let mut produced: Vec<LlamaToken> = Vec::new();
@@ -2098,6 +2144,17 @@ mod tests {
             system_prefix_len(&[ChatMsg::user("x"), ChatMsg::system("s")]),
             0
         );
+    }
+
+    #[test]
+    fn cancel_flag_helper_reports_set_flag() {
+        let flag = AtomicBool::new(false);
+        assert!(!is_cancelled(None));
+        assert!(!is_cancelled(Some(&flag)));
+        flag.store(true, Ordering::Relaxed);
+        assert!(is_cancelled(Some(&flag)));
+        // Sticky: a set flag stays cancelled.
+        assert!(is_cancelled(Some(&flag)));
     }
 
     #[test]
