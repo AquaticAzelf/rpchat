@@ -1916,7 +1916,7 @@ $("clearLocalBtn").addEventListener("click", () => {
   setTimeout(() => location.reload(), 600);
 });
 
-$("shutdownBtn").addEventListener("click", async () => {
+$("shutdownTopBtn").addEventListener("click", async () => {
   if (!confirm("Shut down the app server?")) return;
   try {
     await fetch("/api/shutdown", { method: "POST" });
