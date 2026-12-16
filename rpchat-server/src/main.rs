@@ -94,8 +94,10 @@
 //! (see [`frontend_candidates`]). No embedded fallback page.
 //!
 //! Session ids: `{unix_nanos:x}-{pid}-{counter}` (see [`make_session_id`]),
-//! no `uuid` crate. Character ids supplied by clients must be a single
-//! safe path component (see [`validate_id`]).
+//! no `uuid` crate. Character *and* session ids supplied by clients must be
+//! a single safe path component (see [`validate_id`]): they become
+//! filenames, so hostile ids are rejected with 400 instead of being
+//! silently mangled into another session's file.
 //!
 //! Engine lifetime: the single process-lifetime `Box<Engine>` is leaked
 //! to get `&'static Engine` so `Session<'static>` values can live in the
@@ -171,6 +173,7 @@ struct Config {
     host: String,
     ctx: u32,
     /// 0 = pass `None` through to the core (llama.cpp default threads).
+    /// Default is [`rpchat_core::default_thread_count`] (physical cores - 1).
     threads: u32,
     /// Layers to offload to GPU (E1). 0 = CPU only / core default.
     /// Only has an effect in a `--features vulkan` build.
