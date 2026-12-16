@@ -1747,25 +1747,25 @@ async function characterHelper(mode) {
     first_message: $("charFirstMessage").value.trim(),
   };
   const system =
-    "You are a roleplay character designer. Reply with ONE JSON object only, keys: name, persona, setting, first_message. No prose outside the JSON.";
+    "You are a roleplay character designer. Reply with ONE JSON object only, keys: name, persona, setting, first_message. persona: 120-160 words covering who they are, how they speak, what they want, one contradiction, and one quoted example line of dialogue. setting: 2-3 concrete sentences. first_message: 3-5 sentences mixing action and dialogue that open the scene. No prose outside the JSON.";
   const steer = ($("characterSteer")?.value || "").trim();
   const steerLine = steer ? "\nDirection: " + steer : "";
   const anyField =
     fields.name || fields.persona || fields.setting || fields.first_message;
   const prompt =
     mode === "improve"
-      ? "Improve this roleplay character in the given direction. Keep its identity, sharpen persona (max 120 words), setting and first message." +
+      ? "Improve this roleplay character in the given direction. Keep its identity but make everything richer and more specific: deeper persona with an example line, a more concrete setting, a more alive first message." +
         steerLine +
         "\nCurrent: " +
         JSON.stringify(fields)
       : anyField
-        ? "This roleplay character is a work in progress. Keep every detail the author already wrote, improve it where it can be sharper, and fill EVERY empty field with content that fits the rest. persona max 120 words; first_message opens the scene in character." +
+        ? "This roleplay character is a work in progress. Keep every detail the author already wrote, improve it where it can be sharper, and fill EVERY empty field with rich, specific content that fits the rest." +
           steerLine +
           "\nCurrent: " +
           JSON.stringify(fields)
         : "Invent a completely original roleplay character, nothing constrained." +
           steerLine +
-          ". persona max 120 words; first_message opens the scene in character.";
+          ". Make it specific and alive, not generic.";
   note.hidden = false;
   note.textContent = "Drafting with the local model…";
   try {
@@ -1775,8 +1775,8 @@ async function characterHelper(mode) {
       body: JSON.stringify({
         prompt,
         system,
-        max_tokens: 320,
-        sampler: Object.assign(readSampler(), { max_tokens: 320 }),
+        max_tokens: 512,
+        sampler: Object.assign(readSampler(), { max_tokens: 512 }),
       }),
     });
     if (res.status === 404 || res.status === 405) {
@@ -1923,4 +1923,14 @@ $("shutdownTopBtn").addEventListener("click", async () => {
   } catch (_) {}
   document.body.innerHTML =
     '<div style="display:flex;align-items:center;justify-content:center;height:100vh;font-family:system-ui;color:#b8b5ad;background:#131316">The app has shut down. You can close this tab.</div>';
+});
+
+// ------------------------------------------------------------- sticky sampler
+// The tuned defaults (repeat 1.15, last n 128, DRY 0.8) stay applied from now
+// on: every change is saved here and restored at load.
+const SAMPLER_KEY = "rpchat.sampler.v1";
+const savedSampler = readStorage(SAMPLER_KEY, null);
+if (savedSampler) applySampler(savedSampler);
+document.querySelectorAll("#samplerPanel input").forEach((el) => {
+  el.addEventListener("change", () => writeStorage(SAMPLER_KEY, readSampler()));
 });
