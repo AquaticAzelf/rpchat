@@ -128,7 +128,10 @@ type Characters = Arc<Mutex<HashMap<String, CharacterCard>>>;
 
 #[derive(Clone)]
 struct AppState {
-    engine: &'static Engine,
+    /// The process-lifetime engine. Always `Some` in the real server;
+    /// router tests that only exercise persistence/CRUD routes build a
+    /// state with `None` (no GGUF model needed).
+    engine: Option<&'static Engine>,
     model_path: String,
     sessions: Sessions,
     characters: Characters,
@@ -1482,16 +1485,20 @@ fn err_response(status: StatusCode, message: impl Into<String>) -> (StatusCode, 
 }
 
 async fn health(State(state): State<AppState>) -> Json<Value> {
-    let gpu_layers = state.engine.config().gpu_layers;
+    // Router tests run without a model; the real server always has one.
+    let (gpu_layers, n_ctx) = state
+        .engine
+        .map(|e| (e.config().gpu_layers, e.config().n_ctx))
+        .unwrap_or((0, 0));
     Json(json!({
         "ok": true,
         // P2b: false until the startup warmup decode finished; the first
         // real turn is then guaranteed to hit a warm pipeline cache.
         "ready": state.ready.load(Ordering::SeqCst),
         "model_path": state.model_path,
-        "ctx": state.engine.config().n_ctx,
+        "ctx": n_ctx,
         // Alias the current frontend reads (it does not look at `ctx`).
-        "context_length": state.engine.config().n_ctx,
+        "context_length": n_ctx,
         // Effective backend: Vulkan only when compiled in AND layers were
         // requested at runtime; a CPU build with --gpu-layers still runs CPU.
         "backend": if cfg!(feature = "vulkan") && gpu_layers > 0 { "vulkan" } else { "cpu" },
@@ -1700,7 +1707,9 @@ async fn chat(
     let kind_message = req.message;
     let kind_character = req.character;
     let sampler_input = req.sampler;
-    let engine = state.engine;
+    let engine = state
+        .engine
+        .expect("engine is always present when serving generation routes");
     let sessions = state.sessions.clone();
     let data_dir = state.data_dir.clone();
     let kv_save_debounce_ms = state.kv_save_debounce_ms;
@@ -1733,7 +1742,9 @@ async fn gen_action(
     if session_id.is_empty() {
         return Err(err_response(StatusCode::BAD_REQUEST, "session_id must not be empty"));
     }
-    let engine = state.engine;
+    let engine = state
+        .engine
+        .expect("engine is always present when serving generation routes");
     let sessions = state.sessions.clone();
     let data_dir = state.data_dir.clone();
     let kv_save_debounce_ms = state.kv_save_debounce_ms;
@@ -1877,6 +1888,30 @@ async fn reset_session(
 
 // ---------------------------------------------------------------- main
 
+/// Build the HTTP router: the API routes plus the static frontend
+/// fallback. Extracted so tests can drive it with `tower::ServiceExt::
+/// oneshot` (no socket needed).
+fn build_router(state: AppState, frontend_dir: PathBuf) -> Router {
+    Router::new()
+        .route("/api/health", get(health))
+        .route("/api/characters", get(list_characters).post(upsert_character))
+        .route("/api/characters/{id}", delete(delete_character))
+        .route("/api/sessions", get(list_sessions))
+        .route("/api/session", post(create_session).delete(delete_session_body))
+        .route("/api/session/import", post(import_session))
+        .route(
+            "/api/session/{id}",
+            get(get_session).delete(delete_session_path),
+        )
+        .route("/api/chat", post(chat))
+        .route("/api/chat/regenerate", post(regenerate))
+        .route("/api/chat/continue", post(continue_chat))
+        .route("/api/chat/truncate", post(truncate_chat))
+        .route("/api/reset", post(reset_session))
+        .fallback_service(ServeDir::new(frontend_dir).append_index_html_on_directories(true))
+        .with_state(state)
+}
+
 #[tokio::main(flavor = "multi_thread")]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -1954,7 +1989,7 @@ async fn main() {
 
     let ready = Arc::new(AtomicBool::new(false));
     let state = AppState {
-        engine,
+        engine: Some(engine),
         model_path: model_path.display().to_string(),
         sessions: Arc::new(Mutex::new(sessions_map)),
         characters: Arc::new(Mutex::new(characters)),
@@ -1968,23 +2003,7 @@ async fn main() {
     let warm_gate = state.gate.clone();
     let warm_ready = state.ready.clone();
 
-    let app = Router::new()
-        .route("/api/health", get(health))        .route("/api/characters", get(list_characters).post(upsert_character))
-        .route("/api/characters/{id}", delete(delete_character))
-        .route("/api/sessions", get(list_sessions))
-        .route("/api/session", post(create_session).delete(delete_session_body))
-        .route("/api/session/import", post(import_session))
-        .route(
-            "/api/session/{id}",
-            get(get_session).delete(delete_session_path),
-        )
-        .route("/api/chat", post(chat))
-        .route("/api/chat/regenerate", post(regenerate))
-        .route("/api/chat/continue", post(continue_chat))
-        .route("/api/chat/truncate", post(truncate_chat))
-        .route("/api/reset", post(reset_session))
-        .fallback_service(ServeDir::new(frontend_dir.clone()).append_index_html_on_directories(true))
-        .with_state(state);
+    let app = build_router(state, frontend_dir.clone());
 
     let addr = format!("{}:{}", cfg.host, cfg.port);
     let listener = match tokio::net::TcpListener::bind(&addr).await {
@@ -2072,6 +2091,60 @@ mod tests {
             role: role.to_string(),
             content: content.to_string(),
         }
+    }
+
+    /// App state for router tests: no engine (CRUD/persistence routes do
+    /// not touch it), fresh in-memory maps, scratch data dir.
+    fn test_state(tag: &str) -> (AppState, PathBuf) {
+        let dir = test_dir(tag);
+        let state = AppState {
+            engine: None,
+            model_path: "test-model".to_string(),
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            characters: Arc::new(Mutex::new(HashMap::new())),
+            data_dir: dir.clone(),
+            gate: Arc::new(TokioMutex::new(())),
+            id_counter: Arc::new(AtomicU64::new(0)),
+            ready: Arc::new(AtomicBool::new(false)),
+            kv_save_debounce_ms: KV_SAVE_DEBOUNCE_MS,
+        };
+        (state, dir)
+    }
+
+    fn test_router(tag: &str) -> (Router, PathBuf) {
+        let (state, dir) = test_state(tag);
+        let router = build_router(state, dir.join("frontend"));
+        (router, dir)
+    }
+
+    /// Drive one request through the router in-process and decode the JSON
+    /// response body (empty bodies become `Value::Null`).
+    async fn send(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        use tower::ServiceExt;
+        let mut builder = axum::http::Request::builder().method(method).uri(uri);
+        let body = match body {
+            Some(v) => {
+                builder = builder.header("content-type", "application/json");
+                axum::body::Body::from(v.to_string())
+            }
+            None => axum::body::Body::empty(),
+        };
+        let resp = app.clone().oneshot(builder.body(body).unwrap()).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+        };
+        (status, value)
     }
 
     #[test]
@@ -2562,5 +2635,196 @@ mod tests {
             serde_json::from_str(r#"{"character":{"name":"Mira","persona":"p"}}"#).unwrap();
         assert_eq!(up.character.id, "");
         assert_eq!(up.character.first_message, "");
+    }
+
+    #[tokio::test]
+    async fn http_health_reports_ready_and_backend() {
+        let (app, dir) = test_router("health");
+        let (status, v) = send(&app, "GET", "/api/health", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["ready"], false);
+        assert_eq!(v["backend"], "cpu");
+        assert_eq!(v["model_path"], "test-model");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn http_character_crud_roundtrip() {
+        let (app, dir) = test_router("characters");
+        let (status, v) = send(
+            &app,
+            "POST",
+            "/api/characters",
+            Some(json!({"character": {"name": "Mira", "persona": "soft-spoken"}})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["character"]["id"], "mira");
+        // Upsert under the same id replaces.
+        let (status, _) = send(
+            &app,
+            "POST",
+            "/api/characters",
+            Some(json!({"character": {"id": "mira", "name": "Mira", "setting": "docks"}})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, v) = send(&app, "GET", "/api/characters", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let chars = v["characters"].as_array().unwrap();
+        assert_eq!(chars.len(), 1);
+        assert_eq!(chars[0]["setting"], "docks");
+        // Persisted on disk, not just in memory.
+        assert!(character_path(&dir, "mira").is_file());
+        let (status, v) = send(&app, "DELETE", "/api/characters/mira", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["id"], "mira");
+        assert!(!character_path(&dir, "mira").exists());
+        let (status, _) = send(&app, "DELETE", "/api/characters/mira", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn http_session_create_get_list_delete() {
+        let (app, dir) = test_router("sessions");
+        let (status, v) = send(
+            &app,
+            "POST",
+            "/api/session",
+            Some(json!({"character": {"name": "Mira"}})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let id = v["session_id"].as_str().unwrap().to_string();
+        assert!(id.starts_with("s-"));
+        assert!(session_path(&dir, &id).is_file());
+        let (status, v) = send(&app, "GET", "/api/sessions", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let sessions = v["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0]["name"], "Mira");
+        assert_eq!(sessions[0]["messages"], 0);
+        let (status, v) = send(&app, "GET", &format!("/api/session/{id}"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["messages"].as_array().unwrap().len(), 0);
+        let (status, _) = send(&app, "GET", "/api/session/unknown", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, v) = send(&app, "DELETE", &format!("/api/session/{id}"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["session_id"], id);
+        assert!(!session_path(&dir, &id).exists());
+        let (status, _) = send(&app, "GET", &format!("/api/session/{id}"), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn http_import_truncate_reset_and_delete_body() {
+        let (app, dir) = test_router("import");
+        let (status, v) = send(
+            &app,
+            "POST",
+            "/api/session/import",
+            Some(json!({
+                "character": {"name": "Mira"},
+                "messages": [
+                    {"role": "system", "content": "ignored"},
+                    {"role": "user", "content": "one"},
+                    {"role": "assistant", "content": "two"},
+                    {"role": "user", "content": "three"}
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let id = v["session_id"].as_str().unwrap().to_string();
+        let (_, v) = send(&app, "GET", &format!("/api/session/{id}"), None).await;
+        // The stored system message is stripped; the card is the system.
+        assert_eq!(v["messages"].as_array().unwrap().len(), 3);
+        // Truncate keeps the first N non-system messages and persists it.
+        let (status, v) = send(
+            &app,
+            "POST",
+            "/api/chat/truncate",
+            Some(json!({"session_id": id.clone(), "keep_messages": 1})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["messages"].as_array().unwrap().len(), 1);
+        let (_, v) = send(&app, "GET", &format!("/api/session/{id}"), None).await;
+        assert_eq!(v["messages"].as_array().unwrap().len(), 1);
+        let (status, _) = send(
+            &app,
+            "POST",
+            "/api/chat/truncate",
+            Some(json!({"session_id": "unknown", "keep_messages": 1})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // Reset clears the history but keeps the session.
+        let (status, _) = send(
+            &app,
+            "POST",
+            "/api/reset",
+            Some(json!({"session_id": id.clone()})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, v) = send(&app, "GET", &format!("/api/session/{id}"), None).await;
+        assert_eq!(v["messages"].as_array().unwrap().len(), 0);
+        // Legacy delete-with-body.
+        let (status, v) = send(
+            &app,
+            "DELETE",
+            "/api/session",
+            Some(json!({"session_id": id.clone()})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["ok"], true);
+        let (status, _) = send(
+            &app,
+            "POST",
+            "/api/reset",
+            Some(json!({"session_id": id})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn http_chat_validates_before_generation() {
+        let (app, dir) = test_router("chat-validate");
+        // Empty message -> 400 before the engine is ever touched.
+        let (status, v) = send(
+            &app,
+            "POST",
+            "/api/chat",
+            Some(json!({"message": "   "})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(v["error"].as_str().unwrap().contains("message"));
+        // Empty session id on the gen actions -> 400 as well.
+        let (status, _) = send(
+            &app,
+            "POST",
+            "/api/chat/regenerate",
+            Some(json!({"session_id": ""})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = send(
+            &app,
+            "POST",
+            "/api/chat/continue",
+            Some(json!({"session_id": "  "})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
