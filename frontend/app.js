@@ -1613,18 +1613,22 @@ async function characterHelper(mode) {
     "You are a roleplay character designer. Reply with ONE JSON object only, keys: name, persona, setting, first_message. No prose outside the JSON.";
   const steer = ($("characterSteer")?.value || "").trim();
   const steerLine = steer ? "\nDirection: " + steer : "";
+  const anyField =
+    fields.name || fields.persona || fields.setting || fields.first_message;
   const prompt =
     mode === "improve"
-      ? "Improve this roleplay character. Keep its identity, sharpen persona (max 120 words), setting and first message." +
+      ? "Improve this roleplay character in the given direction. Keep its identity, sharpen persona (max 120 words), setting and first message." +
         steerLine +
         "\nCurrent: " +
         JSON.stringify(fields)
-      : "Invent an original roleplay character" +
-        (fields.name ? " named " + fields.name : "") +
-        (fields.setting ? " in this setting: " + fields.setting : "") +
-        (fields.persona ? ". Rough idea: " + fields.persona : "") +
-        steerLine +
-        ". persona max 120 words; first_message opens the scene in character.";
+      : anyField
+        ? "This roleplay character is a work in progress. Keep every detail the author already wrote, improve it where it can be sharper, and fill EVERY empty field with content that fits the rest. persona max 120 words; first_message opens the scene in character." +
+          steerLine +
+          "\nCurrent: " +
+          JSON.stringify(fields)
+        : "Invent a completely original roleplay character, nothing constrained." +
+          steerLine +
+          ". persona max 120 words; first_message opens the scene in character.";
   note.hidden = false;
   note.textContent = "Drafting with the local model…";
   try {
@@ -1658,3 +1662,12 @@ async function characterHelper(mode) {
 }
 $("generateCharacterBtn").addEventListener("click", () => characterHelper("generate"));
 $("improveCharacterBtn").addEventListener("click", () => characterHelper("improve"));
+
+// Improve only makes sense with a direction: gate it on the steer field.
+function syncImproveGate() {
+  const btn = $("improveCharacterBtn");
+  const steer = $("characterSteer");
+  if (btn && steer) btn.disabled = !steer.value.trim();
+}
+$("characterSteer").addEventListener("input", syncImproveGate);
+syncImproveGate();
