@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rpchat</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app" class="shell">
+
+  <header class="topbar">
+    <div class="brand">
+      <span class="wordmark">rpchat</span>
+      <span class="model-meta">
+        <span id="healthDot" class="dot" aria-hidden="true"></span>
+        <span id="modelName" class="model-name">model unavailable</span>
+      </span>
+    </div>
+    <div class="topbar-actions">
+      <span id="liveRate" class="live-rate" title="Last reply rate">— tok/s</span>
+      <button id="newChatBtn" type="button" class="btn btn-secondary">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="M12 5v14"/></svg>
+        <span>New chat</span>
+      </button>
+    </div>
+  </header>
+
+  <div class="workbench">
+
+    <aside class="sidebar">
+      <details id="characterPanel" class="panel" open>
+        <summary class="panel-title">
+          <span>Character</span>
+          <svg class="icon chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+        </summary>
+        <div class="panel-body">
+          <label class="field">
+            <span class="field-label">Name</span>
+            <input id="charName" class="text-input" type="text" placeholder="Mira" autocomplete="off">
+          </label>
+          <label class="field">
+            <span class="field-label">Persona</span>
+            <textarea id="charPersona" class="text-input" rows="4" placeholder="Who they are and how they speak"></textarea>
+          </label>
+          <label class="field">
+            <span class="field-label">Setting</span>
+            <textarea id="charSetting" class="text-input" rows="3" placeholder="Where this takes place"></textarea>
+          </label>
+          <p class="hint">Applies when a new chat starts</p>
+        </div>
+      </details>
+
+      <section class="panel" aria-labelledby="samplerTitle">
+        <h2 id="samplerTitle" class="panel-title static">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="19" x2="3" y1="20" y2="20"/><line x1="14" x2="2" y1="2" y2="6"/><line x1="8" x2="10" y1="10" y2="14"/><line x1="16" x2="18" y1="18" y2="22"/></svg>
+          <span>Sampler</span>
+        </h2>
+        <div class="panel-body">
+          <div class="field sampler-row">
+            <label class="field-label" for="tempRange">Temperature</label>
+            <input id="tempRange" type="range" min="0" max="2" step="0.05" value="0.8">
+            <input id="tempNumber" class="number-input" type="number" min="0" max="2" step="0.05" value="0.8" aria-label="Temperature value">
+          </div>
+          <div class="field sampler-row">
+            <label class="field-label" for="topPRange">Top p</label>
+            <input id="topPRange" type="range" min="0" max="1" step="0.05" value="0.95">
+            <input id="topPNumber" class="number-input" type="number" min="0" max="1" step="0.05" value="0.95" aria-label="Top p value">
+          </div>
+          <div class="field sampler-row">
+            <label class="field-label" for="minPRange">Min p</label>
+            <input id="minPRange" type="range" min="0" max="1" step="0.05" value="0.05">
+            <input id="minPNumber" class="number-input" type="number" min="0" max="1" step="0.05" value="0.05" aria-label="Min p value">
+          </div>
+          <div class="field sampler-row">
+            <label class="field-label" for="maxTokens">Max tokens</label>
+            <span class="sampler-spacer" aria-hidden="true"></span>
+            <input id="maxTokens" class="number-input wide" type="number" min="1" max="4096" step="1" value="256">
+          </div>
+        </div>
+      </section>
+    </aside>
+
+    <main class="main">
+      <div id="transcript" class="transcript" aria-live="off">
+        <p id="emptyState" class="empty-state">No messages yet — write the first line below</p>
+      </div>
+
+      <p id="errorLine" class="error-line" role="alert" hidden></p>
+
+      <form id="composer" class="composer">
+        <label class="composer-label" for="messageInput">Message</label>
+        <textarea id="messageInput" rows="3" placeholder="Write a line to continue"></textarea>
+        <div class="composer-actions">
+          <button id="stopBtn" type="button" class="btn btn-secondary" disabled>
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/></svg>
+            <span>Stop</span>
+          </button>
+          <button id="sendBtn" type="submit" class="btn btn-primary">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 3 3 9-3 9 19-9Z"/><path d="M6 12h16"/></svg>
+            <span>Send</span>
+          </button>
+        </div>
+      </form>
+    </main>
+
+  </div>
+</div>
+<script src="app.js"></script>
+</body>
+</html>
