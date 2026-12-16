@@ -43,6 +43,13 @@
 //! - `POST /api/reset` `{session_id}` -> clears the session history and
 //!   drops its core KV (the character/system is retained via the stored
 //!   card; the next turn lazily rebuilds). Persisted as an empty session.
+//! - `POST /api/generate` `{prompt, system?, max_tokens? (default 320,
+//!   capped at 1024), sampler?}` -> `{reply, stats{gen_tokens,fed_tokens,
+//!   tok_per_sec,elapsed_ms}}`: stateless one-shot generation for the
+//!   character-creator helper. No session is created or persisted (fresh
+//!   context per call, so the whole prompt is prefilled every time), but it
+//!   takes the same generation gate as chat and a client disconnect sets
+//!   the cooperative cancel flag like the SSE path.
 //! - Static frontend via `tower_http::ServeDir` (index.html at `/`).
 //!
 //! Persistence: `--data-dir DIR` (default `./app-data` relative to cwd).
@@ -1240,6 +1247,19 @@ fn resolve_sampler(input: Option<&SamplerInput>, stored: &SamplerWire) -> Sample
     }
 }
 
+/// Default and hard cap for `/api/generate` (short creative drafts).
+const GENERATE_DEFAULT_MAX_TOKENS: usize = 320;
+const GENERATE_MAX_TOKENS_CAP: usize = 1024;
+
+/// Effective `max_tokens` for `/api/generate`: the top-level field wins,
+/// then `sampler.max_tokens`, then the 320 default; always capped at 1024.
+fn generate_max_tokens(top: Option<u32>, sampler: Option<&SamplerInput>) -> usize {
+    top.map(|n| n as usize)
+        .or_else(|| sampler.and_then(|s| s.max_tokens))
+        .unwrap_or(GENERATE_DEFAULT_MAX_TOKENS)
+        .min(GENERATE_MAX_TOKENS_CAP)
+}
+
 #[derive(Debug, Deserialize)]
 struct ChatRequest {
     #[serde(default)]
@@ -1256,6 +1276,20 @@ struct ChatRequest {
 #[derive(Debug, Deserialize)]
 struct GenActionRequest {
     session_id: String,
+    #[serde(default)]
+    sampler: Option<SamplerInput>,
+}
+
+/// `POST /api/generate`: stateless one-shot generation for the creator
+/// helper. `max_tokens` defaults to 320 and is capped at 1024; sampler
+/// fields share the chat wire shape ([`SamplerInput`]).
+#[derive(Debug, Deserialize)]
+struct GenerateRequest {
+    prompt: String,
+    #[serde(default)]
+    system: Option<String>,
+    #[serde(default)]
+    max_tokens: Option<u32>,
     #[serde(default)]
     sampler: Option<SamplerInput>,
 }
@@ -1577,6 +1611,49 @@ fn spawn_generation(
                 .text("keep-alive"),
         )
         .into_response()
+}
+
+/// Sets the cooperative cancel flag when dropped. The `/api/generate`
+/// handler keeps one for its whole life: if the client disconnects, axum
+/// drops the handler future, the guard drops with it, and the blocking
+/// decode loop stops at its next round (the partial reply is discarded -
+/// there is no stream left to deliver it on).
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Run one-shot generation on the blocking pool under the generation gate.
+///
+/// The gate and the blocking work live in a spawned task, not the caller's
+/// future: when the client disconnects the handler future is dropped while
+/// the decode is still winding down, and the gate must stay held until it
+/// actually stops (same invariant as the SSE path). Cancellation travels
+/// through `cancel`, which the caller's [`CancelOnDrop`] sets on disconnect.
+async fn run_one_shot_generation(
+    gate: Arc<TokioMutex<()>>,
+    cancel: Arc<AtomicBool>,
+    work: impl FnOnce(&AtomicBool) -> Result<(String, GenStats), String> + Send + 'static,
+) -> Result<(String, GenStats), String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let _gate = gate.lock().await;
+        // The client may have hung up while this request waited for the
+        // gate; do not start a decode nobody will read.
+        if tx.is_closed() {
+            return;
+        }
+        let joined = tokio::task::spawn_blocking(move || work(&cancel)).await;
+        let _ = tx.send(match joined {
+            Ok(result) => result,
+            Err(e) => Err(format!("generation task failed: {e}")),
+        });
+    });
+    rx.await
+        .unwrap_or_else(|_| Err("generation task dropped".to_string()))
 }
 
 // ------------------------------------------------------------ handlers
@@ -1992,6 +2069,56 @@ async fn reset_session(
     }
 }
 
+/// `POST /api/generate`: stateless one-shot generation for the creator
+/// helper (see module docs). All validation stays before the engine is
+/// touched, so router tests can exercise it without a model.
+async fn generate(
+    State(state): State<AppState>,
+    Json(req): Json<GenerateRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if req.prompt.trim().is_empty() {
+        return Err(err_response(StatusCode::BAD_REQUEST, "prompt must not be empty"));
+    }
+    let max_tokens = generate_max_tokens(req.max_tokens, req.sampler.as_ref());
+    if max_tokens == 0 {
+        return Err(err_response(StatusCode::BAD_REQUEST, "max_tokens must be > 0"));
+    }
+    let mut sampler = sampler_from_input(req.sampler.as_ref());
+    sampler.max_tokens = max_tokens;
+    let mut messages = Vec::with_capacity(2);
+    if let Some(system) = req.system.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        messages.push(ChatMsg::system(system));
+    }
+    messages.push(ChatMsg::user(req.prompt));
+    let engine = state
+        .engine
+        .expect("engine is always present when serving generation routes");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let guard = CancelOnDrop(cancel.clone());
+    // Core errors on this path are request-shaped (sampler ranges,
+    // prompt + max_tokens vs n_ctx) or rare decode failures; surface the
+    // core message as a 400 instead of inventing a mapping.
+    let result = run_one_shot_generation(state.gate.clone(), cancel, move |cancel| {
+        engine
+            .generate_msgs_with_cancel(&messages, &sampler, Some(cancel))
+            .map_err(|e| e.to_string())
+    })
+    .await;
+    drop(guard);
+    match result {
+        Ok((reply, stats)) => Ok(Json(json!({
+            "reply": reply,
+            "stats": {
+                "gen_tokens": stats.gen_tokens,
+                "fed_tokens": stats.prompt_tokens,
+                "tok_per_sec": stats.gen_tokens_per_sec(),
+                "elapsed_ms": stats.elapsed.as_millis(),
+            },
+        }))),
+        Err(message) => Err(err_response(StatusCode::BAD_REQUEST, message)),
+    }
+}
+
 // ---------------------------------------------------------------- main
 
 /// Build the HTTP router: the API routes plus the static frontend
@@ -2014,6 +2141,7 @@ fn build_router(state: AppState, frontend_dir: PathBuf) -> Router {
         .route("/api/chat/continue", post(continue_chat))
         .route("/api/chat/truncate", post(truncate_chat))
         .route("/api/reset", post(reset_session))
+        .route("/api/generate", post(generate))
         .fallback_service(ServeDir::new(frontend_dir).append_index_html_on_directories(true));
     let app = if state.allow_remote {
         app
@@ -3091,6 +3219,111 @@ mod tests {
         let nested = dir.join("a").join("b").join("y.json");
         write_json_atomic(&nested, &json!({"n": true})).unwrap();
         assert!(nested.is_file());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn generate_max_tokens_default_cap_and_precedence() {
+        assert_eq!(generate_max_tokens(None, None), 320);
+        assert_eq!(generate_max_tokens(Some(64), None), 64);
+        assert_eq!(generate_max_tokens(Some(0), None), 0); // rejected by the handler
+        assert_eq!(generate_max_tokens(Some(4096), None), 1024);
+        // A sampler-level value is honored when the top-level field is absent.
+        let sampler = SamplerInput {
+            max_tokens: Some(128),
+            ..SamplerInput::default()
+        };
+        assert_eq!(generate_max_tokens(None, Some(&sampler)), 128);
+        assert_eq!(generate_max_tokens(Some(16), Some(&sampler)), 16);
+        // ...and capped too.
+        let sampler = SamplerInput {
+            max_tokens: Some(9999),
+            ..SamplerInput::default()
+        };
+        assert_eq!(generate_max_tokens(None, Some(&sampler)), 1024);
+    }
+
+    #[test]
+    fn cancel_on_drop_sets_flag() {
+        let flag = Arc::new(AtomicBool::new(false));
+        {
+            let _guard = CancelOnDrop(flag.clone());
+            assert!(!flag.load(Ordering::Relaxed));
+        }
+        assert!(flag.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn http_generate_validates_before_generation() {
+        let (app, dir) = test_router("generate-validate");
+        // Empty / whitespace-only prompt -> 400 before the engine is touched.
+        for prompt in ["", "   "] {
+            let (status, v) = send(
+                &app,
+                "POST",
+                "/api/generate",
+                Some(json!({"prompt": prompt})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "prompt {prompt:?}");
+            assert!(v["error"].as_str().unwrap().contains("prompt"));
+        }
+        // max_tokens 0 is invalid (core requires > 0); oversized values are
+        // capped, which the pure helper test covers.
+        let (status, v) = send(
+            &app,
+            "POST",
+            "/api/generate",
+            Some(json!({"prompt": "hi", "max_tokens": 0})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(v["error"].as_str().unwrap().contains("max_tokens"));
+        // Missing required field -> axum JSON rejection.
+        let (status, _) = send(&app, "POST", "/api/generate", Some(json!({}))).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        // Only POST is routed.
+        let (status, _) = send(&app, "GET", "/api/generate", None).await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Happy path needs a real model: router tests run with `engine: None`.
+    /// Mirrors the core's ignored model tests - set RPCHAT_TEST_MODEL to a
+    /// GGUF path and run `cargo test --release -- --ignored`.
+    #[tokio::test]
+    #[ignore = "needs a GGUF model via RPCHAT_TEST_MODEL"]
+    async fn http_generate_happy_path_needs_model() {
+        let Ok(path) = std::env::var("RPCHAT_TEST_MODEL") else {
+            return;
+        };
+        let engine: &'static Engine = Box::leak(Box::new(
+            Engine::load(Path::new(&path), 2048, Some(4), 0).expect("load model"),
+        ));
+        let (mut state, dir) = test_state("generate-happy");
+        state.engine = Some(engine);
+        let app = build_router(state, dir.join("frontend"));
+        let (status, v) = send(
+            &app,
+            "POST",
+            "/api/generate",
+            Some(json!({
+                "prompt": "Name one color.",
+                "system": "Answer with one word.",
+                "max_tokens": 8,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(v["reply"].is_string());
+        let stats = &v["stats"];
+        assert!(stats["gen_tokens"].as_u64().unwrap() > 0);
+        assert!(stats["fed_tokens"].as_u64().unwrap() > 0);
+        assert!(stats["tok_per_sec"].is_number());
+        assert!(stats["elapsed_ms"].is_number());
+        // No session is created or persisted by /api/generate.
+        let (_, sessions) = send(&app, "GET", "/api/sessions", None).await;
+        assert_eq!(sessions["sessions"].as_array().unwrap().len(), 0);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

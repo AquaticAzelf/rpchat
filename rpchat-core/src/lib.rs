@@ -9,6 +9,10 @@
 //!   detokenized pieces through an `FnMut(&str)` callback (flushed by the
 //!   caller per piece for token streaming) and return [`GenStats`].
 //!   [`Engine::generate`] keeps the phase-2 signature as a wrapper.
+//!   [`Engine::generate_msgs_with_cancel`] is the non-streaming one-shot
+//!   path with a cooperative cancel flag: a fresh context per call (no
+//!   session, no KV reuse - a full prefill each time), used by the
+//!   server's stateless `/api/generate` endpoint.
 //! - Chat-template rendering happens inside the core:
 //!   [`Engine::render_chat`] first tries the template baked into the GGUF
 //!   via llama-cpp-2's `chat_template` / `apply_chat_template` (available
@@ -871,7 +875,7 @@ impl Engine {
         sampler: &SamplerParams,
         mut on_token: impl FnMut(&str),
     ) -> Result<GenStats> {
-        let (_, stats) = self.generate_internal(prompt, sampler, &mut on_token)?;
+        let (_, stats) = self.generate_internal(prompt, sampler, None, &mut on_token)?;
         Ok(stats)
     }
 
@@ -887,21 +891,38 @@ impl Engine {
             return err("empty messages");
         }
         let prompt = self.render_chat(messages, true)?;
-        let (_, stats) = self.generate_internal(&prompt, sampler, &mut on_token)?;
+        let (_, stats) = self.generate_internal(&prompt, sampler, None, &mut on_token)?;
         Ok(stats)
     }
 
     /// Non-streaming generate for chat messages. Returns reply + stats.
+    ///
+    /// One-shot: every call creates a fresh context and feeds the whole
+    /// prompt (no session, no KV reuse across calls), so the cost is a
+    /// full prefill per call - fine for short drafts, not for long chats.
     pub fn generate_msgs(
         &self,
         messages: &[ChatMsg],
         sampler: &SamplerParams,
     ) -> Result<(String, GenStats)> {
+        self.generate_msgs_with_cancel(messages, sampler, None)
+    }
+
+    /// [`Self::generate_msgs`] with cooperative cancellation: `cancel` is
+    /// polled once per decode round (see [`is_cancelled`]); a set flag ends
+    /// generation early and the partial reply is returned. Used by the
+    /// non-streaming generate endpoint, where client disconnect sets it.
+    pub fn generate_msgs_with_cancel(
+        &self,
+        messages: &[ChatMsg],
+        sampler: &SamplerParams,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(String, GenStats)> {
         if messages.is_empty() {
             return err("empty messages");
         }
         let prompt = self.render_chat(messages, true)?;
-        self.generate_internal(&prompt, sampler, &mut |_| {})
+        self.generate_internal(&prompt, sampler, cancel, &mut |_| {})
     }
 
     /// Generate up to `max_tokens` tokens for `prompt` (phase-2 signature,
@@ -918,13 +939,14 @@ impl Engine {
     ) -> Result<(String, GenStats)> {
         let mut sp = sampler_params.clone();
         sp.max_tokens = max_tokens;
-        self.generate_internal(prompt, &sp, &mut |_| {})
+        self.generate_internal(prompt, &sp, None, &mut |_| {})
     }
 
     fn generate_internal(
         &self,
         prompt: &str,
         sampler: &SamplerParams,
+        cancel: Option<&AtomicBool>,
         on_token: &mut dyn FnMut(&str),
     ) -> Result<(String, GenStats)> {
         validate_sampler(sampler)?;
@@ -957,7 +979,7 @@ impl Engine {
             prompt_len as i32,
             &mut batch,
             sampler,
-            None,
+            cancel,
             on_token,
             batch_cap,
             &prompt_tokens,
