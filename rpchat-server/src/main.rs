@@ -466,6 +466,7 @@ impl SamplerWire {
             dry_multiplier: self.dry_multiplier,
             dry_base: self.dry_base,
             dry_allowed_len: self.dry_allowed_len,
+            speculative: None,
         }
     }
 

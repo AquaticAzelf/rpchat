@@ -45,6 +45,14 @@
 //!   restores it (replacing the cache), and [`Session::set_history`]
 //!   adopts a persisted history without replay so the next turn
 //!   prefix-verifies the restored tokens and rebuilds only on mismatch.
+//! - N-gram speculative decoding (P2c): [`SamplerParams::speculative`]
+//!   opts the generation loop into drafting from the session's own token
+//!   window ([`ngram_draft`]), verifying a whole draft with one batched
+//!   decode and accepting the longest matching prefix
+//!   ([`spec_accept_with`]). Exactness: the target sampler is
+//!   authoritative at every position, which is only sound for the
+//!   deterministic (greedy, temperature 0) sampler chain - `validate_sampler`
+//!   rejects speculative + temperature > 0. Off by default.
 
 use std::fmt;
 use std::num::NonZeroU32;
@@ -178,6 +186,31 @@ pub struct SamplerParams {
     pub dry_base: f32,
     /// DRY minimum repeat length before it penalizes (0 = every repeat).
     pub dry_allowed_len: i32,
+    /// N-gram speculative decoding (P2c). `None` = off (default). Only
+    /// valid with temperature 0 (greedy): the exact-acceptance path
+    /// relies on the target sampler being deterministic.
+    pub speculative: Option<SpeculativeParams>,
+}
+
+/// N-gram speculative decoding knobs (P2c). Drafts are looked up in the
+/// generation window: the last `ngram` tokens are matched against the
+/// most recent earlier occurrence and its continuation (up to
+/// `max_draft` tokens) is verified in one batched decode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpeculativeParams {
+    /// Length of the suffix used for the n-gram lookup (K).
+    pub ngram: usize,
+    /// Maximum draft tokens per round (D).
+    pub max_draft: usize,
+}
+
+impl Default for SpeculativeParams {
+    fn default() -> Self {
+        Self {
+            ngram: 8,
+            max_draft: 8,
+        }
+    }
 }
 
 impl Default for SamplerParams {
@@ -196,6 +229,7 @@ impl Default for SamplerParams {
             dry_multiplier: 0.0,
             dry_base: 1.75,
             dry_allowed_len: 2,
+            speculative: None,
         }
     }
 }
@@ -331,6 +365,20 @@ fn validate_sampler(sp: &SamplerParams) -> Result<()> {
             sp.dry_allowed_len
         ));
     }
+    if let Some(spec) = sp.speculative {
+        // Exactness: acceptance compares the draft against the target's
+        // own sample at each position, which only preserves the output
+        // distribution when that sample is deterministic (greedy).
+        if sp.temperature != 0.0 {
+            return err(format!(
+                "speculative decoding requires temperature 0 (greedy), got {}",
+                sp.temperature
+            ));
+        }
+        if spec.ngram == 0 || spec.max_draft == 0 {
+            return err("speculative ngram/max_draft must be > 0");
+        }
+    }
     Ok(())
 }
 
@@ -428,6 +476,81 @@ pub fn feed_plan(kv_len: usize, history: &[LlamaToken], rendered: &[LlamaToken])
     } else {
         (0, true)
     }
+}
+
+/// Result of verifying one speculative draft against the target sampler
+/// (see [`spec_accept_with`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpecAccept {
+    /// Number of leading draft tokens the target agreed with.
+    pub accepted: usize,
+    /// The target's token after the accepted prefix: the replacement on a
+    /// mismatch, or the bonus token when the whole draft matched.
+    pub next: Option<LlamaToken>,
+}
+
+/// Acceptance math for speculative decoding (pure): walk the draft,
+/// asking `target(j)` for the target sampler's token at draft position
+/// `j`. The first disagreement ends the walk (that target token replaces
+/// the rest of the draft); when every draft token matches, one more
+/// target call yields the bonus token that the last batched logits
+/// already predict for free.
+///
+/// This is exact by construction: no draft token is ever kept unless the
+/// target itself produced it, so the accepted sequence is always a
+/// sequence the target sampler could have generated on its own. With a
+/// stochastic target that is not enough to preserve the distribution
+/// (rejection sampling would be needed); with a deterministic (greedy)
+/// target it is exactly the target's output.
+pub fn spec_accept_with(
+    draft: &[LlamaToken],
+    mut target: impl FnMut(usize) -> LlamaToken,
+) -> SpecAccept {
+    for (j, &d) in draft.iter().enumerate() {
+        let t = target(j);
+        if t != d {
+            return SpecAccept {
+                accepted: j,
+                next: Some(t),
+            };
+        }
+    }
+    SpecAccept {
+        accepted: draft.len(),
+        next: Some(target(draft.len())),
+    }
+}
+
+/// N-gram draft lookup (pure): find the most recent earlier occurrence of
+/// the longest suffix of `window` (at most `ngram` tokens) and return its
+/// continuation, at most `max_draft` tokens, truncated at the first token
+/// for which `is_stop` is true. Empty when no suffix of length >= 1
+/// occurred before.
+pub fn ngram_draft(
+    window: &[LlamaToken],
+    ngram: usize,
+    max_draft: usize,
+    is_stop: impl Fn(LlamaToken) -> bool,
+) -> Vec<LlamaToken> {
+    let len = window.len();
+    if len < 2 || ngram == 0 || max_draft == 0 {
+        return Vec::new();
+    }
+    let max_l = ngram.min(len - 1);
+    for l in (1..=max_l).rev() {
+        let query = &window[len - l..];
+        // Most recent occurrence ending before the final token.
+        let found = (l..len).rev().find(|&e| &window[e - l..e] == query);
+        if let Some(e) = found {
+            let end = (e + max_draft).min(len);
+            let mut draft: Vec<LlamaToken> = window[e..end].to_vec();
+            if let Some(pos) = draft.iter().position(|&t| is_stop(t)) {
+                draft.truncate(pos);
+            }
+            return draft;
+        }
+    }
+    Vec::new()
 }
 
 /// Earliest byte position of any stop string in `text`, if any.
@@ -752,6 +875,7 @@ impl Engine {
             sampler,
             on_token,
             batch_cap,
+            &prompt_tokens,
         )?;
 
         let gen_elapsed = t_gen_start.elapsed();
@@ -1222,6 +1346,7 @@ impl<'engine> Session<'engine> {
                 sampler,
                 on_token,
                 batch_cap,
+                &rendered_tokens,
             ) {
                 Ok(r) => r,
                 Err(e) => {
@@ -1306,10 +1431,77 @@ struct GenRun {
     fed_tokens: usize,
 }
 
+/// Streaming text/stop bookkeeping for one generation call. Same
+/// behavior as the pre-P2c inline loop: pieces are held back while they
+/// could still be a prefix of a stop string, and the stop string itself
+/// is never emitted.
+struct TextSink<'a, 'm> {
+    vocab: &'a LlamaVocab<'m>,
+    stops: &'a [String],
+    text: String,
+    emitted: usize,
+    pending: Vec<u8>,
+    on_token: &'a mut dyn FnMut(&str),
+}
+
+impl TextSink<'_, '_> {
+    /// Feed one token. Returns false when a stop string was hit (the
+    /// caller stops generating; `text` is already truncated before it).
+    fn push(&mut self, token: LlamaToken) -> bool {
+        self.pending
+            .extend(self.vocab.token_to_piece(token, false, None));
+        let completed = take_completed_utf8(&mut self.pending);
+        if completed.is_empty() {
+            return true;
+        }
+        self.text.push_str(&completed);
+        if let Some(pos) = find_stop(&self.text, self.stops) {
+            if pos > self.emitted {
+                (self.on_token)(&self.text[self.emitted..pos]);
+            }
+            self.text.truncate(pos);
+            return false;
+        }
+        let hold = stop_holdback_len(&self.text, self.stops);
+        let emit_end = self.text.len() - hold;
+        if emit_end > self.emitted {
+            (self.on_token)(&self.text[self.emitted..emit_end]);
+            self.emitted = emit_end;
+        }
+        true
+    }
+
+    /// Flush at end of generation (skipped when a stop string already
+    /// ended the loop; matches the pre-P2c behavior).
+    fn finish(&mut self) {
+        if !self.pending.is_empty() {
+            let lossy = String::from_utf8_lossy(&self.pending).into_owned();
+            self.text.push_str(&lossy);
+        }
+        if let Some(pos) = find_stop(&self.text, self.stops) {
+            if pos > self.emitted {
+                (self.on_token)(&self.text[self.emitted..pos]);
+            }
+            self.text.truncate(pos);
+        } else if self.text.len() > self.emitted {
+            (self.on_token)(&self.text[self.emitted..]);
+        }
+    }
+}
+
 /// Sampling loop. `batch` must hold the just-decoded chunk whose last
 /// token should be sampled from; `start_pos` is the position the next
-/// generated token will occupy. Streams pieces to `on_token` (with
-/// stop-string holdback) and returns the authoritative reply text.
+/// generated token will occupy; `window` is the token history the
+/// speculative n-gram lookup searches (the prompt; extended with every
+/// generated token). Streams pieces to `on_token` (with stop-string
+/// holdback) and returns the authoritative reply text.
+///
+/// Speculative rounds (P2c, only when `sampler.speculative` is set,
+/// which `validate_sampler` restricts to greedy): the draft is decoded as
+/// one batch with logits requested at every draft position, each position
+/// is verified against the target sampler in order, and the KV tail of
+/// rejected drafts is dropped with `kv_cache_seq_rm`. Every emitted token
+/// is therefore a token the target sampler itself produced.
 fn run_generation(
     ctx: &mut LlamaContext,
     vocab: &LlamaVocab,
@@ -1318,83 +1510,133 @@ fn run_generation(
     batch: &mut LlamaBatch,
     sampler: &SamplerParams,
     on_token: &mut dyn FnMut(&str),
-    _batch_cap: usize,
+    batch_cap: usize,
+    window: &[LlamaToken],
 ) -> Result<GenRun> {
     let mut chain = build_sampler(sampler, model);
-    let mut text = String::new();
-    let mut emitted = 0usize;
-    let mut pending_bytes: Vec<u8> = Vec::new();
     let mut tokens: Vec<LlamaToken> = Vec::with_capacity(sampler.max_tokens);
     let mut fed_tokens = 0usize;
     let mut eog: Option<LlamaToken> = None;
-    let mut stopped_by_stop = false;
     let mut n_cur = start_pos;
     let mut sample_idx = batch.n_tokens() - 1;
+    let mut window: Vec<LlamaToken> = window.to_vec();
+    let n_ctx = ctx.n_ctx() as i32;
+    let mut sink = TextSink {
+        vocab,
+        stops: &sampler.stop_seqs,
+        text: String::new(),
+        emitted: 0,
+        pending: Vec::new(),
+        on_token,
+    };
 
-    for _ in 0..sampler.max_tokens {
-        let token = chain.sample(ctx, sample_idx);
-        chain.accept(token);
-        if vocab.is_eog(token) {
-            eog = Some(token);
-            break;
-        }
-        tokens.push(token);
+    while tokens.len() < sampler.max_tokens {
+        // INVARIANT at round start: KV holds positions 0..n_cur and the
+        // logits at `sample_idx` predict the token at position n_cur.
+        let mut produced: Vec<LlamaToken> = Vec::new();
+        // How many of `produced` are already in KV (speculative drafts).
+        let mut produced_fed = 0usize;
 
-        pending_bytes.extend(vocab.token_to_piece(token, false, None));
-        let completed = take_completed_utf8(&mut pending_bytes);
-        if !completed.is_empty() {
-            text.push_str(&completed);
-            if let Some(pos) = find_stop(&text, &sampler.stop_seqs) {
-                if pos > emitted {
-                    let piece = text[emitted..pos].to_string();
-                    on_token(&piece);
+        if let Some(spec) = sampler.speculative {
+            let remaining = sampler.max_tokens - tokens.len();
+            let room = (n_ctx - n_cur).max(0) as usize;
+            let cap = spec.max_draft.min(remaining).min(room).min(batch_cap.max(1));
+            let draft = ngram_draft(&window, spec.ngram, cap, |t| vocab.is_eog(t));
+            if !draft.is_empty() {
+                let t0 = chain.sample(ctx, sample_idx);
+                chain.accept(t0);
+                if t0 != draft[0] {
+                    produced.push(t0);
+                } else {
+                    // One batched decode for the whole draft, logits at
+                    // every position (the verification samples need them).
+                    batch.clear();
+                    for (j, tok) in draft.iter().enumerate() {
+                        batch
+                            .add(*tok, n_cur + j as i32, &[0], true)
+                            .map_err(|e| EngineError(format!("batch add draft token: {e}")))?;
+                    }
+                    ctx.decode(batch)
+                        .map_err(|e| EngineError(format!("decode draft: {e}")))?;
+                    // Verify the tail; the batch index for draft[j] is j-1
+                    // and the bonus token comes from the last position.
+                    let step = spec_accept_with(&draft[1..], |j| {
+                        let t = chain.sample(ctx, j as i32);
+                        chain.accept(t);
+                        t
+                    });
+                    let accepted = 1 + step.accepted;
+                    produced.extend_from_slice(&draft[..accepted]);
+                    produced_fed = accepted;
+                    if let Some(next) = step.next {
+                        produced.push(next);
+                    }
+                    // Rejected drafts leave invalid KV entries behind.
+                    if accepted < draft.len() {
+                        ctx.kv_cache_seq_rm(0, Some(n_cur as u32 + accepted as u32), None)
+                            .map_err(|e| EngineError(format!("drop rejected draft KV: {e}")))?;
+                    }
                 }
-                text.truncate(pos);
-                stopped_by_stop = true;
+            }
+        }
+        if produced.is_empty() {
+            let t = chain.sample(ctx, sample_idx);
+            chain.accept(t);
+            produced.push(t);
+        }
+
+        // Consume: text/stop/EOG/max-tokens. Draft tokens are already in
+        // KV, so on an early break the KV tail is trimmed to what was
+        // actually pushed to keep token_history/kv_len in lockstep.
+        let mut abort = false;
+        let mut pushed = 0usize;
+        for &tok in &produced {
+            if vocab.is_eog(tok) {
+                eog = Some(tok);
+                abort = true;
                 break;
             }
-            let hold = stop_holdback_len(&text, &sampler.stop_seqs);
-            let emit_end = text.len() - hold;
-            if emit_end > emitted {
-                let piece = text[emitted..emit_end].to_string();
-                on_token(&piece);
-                emitted = emit_end;
+            tokens.push(tok);
+            window.push(tok);
+            pushed += 1;
+            if !sink.push(tok) {
+                abort = true;
+                break;
+            }
+            if tokens.len() >= sampler.max_tokens {
+                abort = true;
+                break;
             }
         }
-
-        if tokens.len() >= sampler.max_tokens {
+        if produced_fed > 0 {
+            if abort && pushed < produced_fed {
+                ctx.kv_cache_seq_rm(0, Some(n_cur as u32 + pushed as u32), None)
+                    .map_err(|e| EngineError(format!("trim draft KV: {e}")))?;
+            }
+            fed_tokens += pushed.min(produced_fed);
+        }
+        if abort {
             break;
         }
+
+        // Feed the last produced token to extend KV and get next logits.
+        // Accepted drafts already occupy n_cur..n_cur+produced_fed-1.
+        let last = *produced.last().expect("round produced at least one token");
         batch.clear();
         batch
-            .add(token, n_cur, &[0], true)
+            .add(last, n_cur + produced_fed as i32, &[0], true)
             .map_err(|e| EngineError(format!("batch add generated token: {e}")))?;
         ctx.decode(batch)
             .map_err(|e| EngineError(format!("decode generated token: {e}")))?;
-        n_cur += 1;
+        // KV now holds the accepted draft tokens plus this last one.
+        n_cur += produced_fed as i32 + 1;
         fed_tokens += 1;
         sample_idx = 0;
     }
 
-    if !stopped_by_stop {
-        if !pending_bytes.is_empty() {
-            let lossy = String::from_utf8_lossy(&pending_bytes).into_owned();
-            text.push_str(&lossy);
-        }
-        if let Some(pos) = find_stop(&text, &sampler.stop_seqs) {
-            if pos > emitted {
-                let piece = text[emitted..pos].to_string();
-                on_token(&piece);
-            }
-            text.truncate(pos);
-        } else if text.len() > emitted {
-            let piece = text[emitted..].to_string();
-            on_token(&piece);
-        }
-    }
-
+    sink.finish();
     Ok(GenRun {
-        text,
+        text: sink.text,
         tokens,
         eog,
         fed_tokens,
@@ -1579,6 +1821,84 @@ mod tests {
     }
 
     #[test]
+    fn ngram_draft_longest_suffix_cap_and_most_recent() {
+        // Longest suffix wins: [1,2,3] occurs earlier and continues 4,5,6,1.
+        let w = toks(&[1, 2, 3, 4, 5, 6, 1, 2, 3]);
+        assert_eq!(ngram_draft(&w, 8, 4, |_| false), toks(&[4, 5, 6, 1]));
+        // Cap limits the draft length.
+        assert_eq!(ngram_draft(&w, 8, 1, |_| false), toks(&[4]));
+        // Most recent occurrence is used: [5,5] last matched at e=5
+        // (continuation 7), not at the earlier e=2 (continuation 5).
+        let w = toks(&[5, 5, 9, 5, 5, 7, 5, 5]);
+        assert_eq!(ngram_draft(&w, 2, 1, |_| false), toks(&[7]));
+        // ngram window bounds the lookup: with ngram=1 the query is the
+        // last token, whose most recent occurrence overlaps at e=len-1,
+        // so the draft is just that token again.
+        assert_eq!(ngram_draft(&w, 1, 4, |_| false), toks(&[5]));
+        // ...and none when the last token never occurred before.
+        let w2 = toks(&[5, 6, 9, 5, 6, 7, 8]);
+        assert!(ngram_draft(&w2, 1, 4, |_| false).is_empty());
+        // Stop tokens truncate the draft ([1,2] repeats -> [3,1,2] -> [3,1]).
+        let w = toks(&[1, 2, 3, 1, 2]);
+        assert_eq!(ngram_draft(&w, 8, 8, |t| t == LlamaToken::new(2)), toks(&[3, 1]));
+        // No earlier occurrence / degenerate inputs.
+        assert!(ngram_draft(&toks(&[1, 2]), 8, 8, |_| false).is_empty());
+        assert!(ngram_draft(&[], 8, 8, |_| false).is_empty());
+        assert!(ngram_draft(&w, 8, 0, |_| false).is_empty());
+        assert!(ngram_draft(&w, 0, 8, |_| false).is_empty());
+    }
+
+    #[test]
+    fn spec_accept_exact_math() {
+        let draft = toks(&[10, 11, 12]);
+        // Whole draft matches: bonus is the (D+1)-th target token, and the
+        // target is queried exactly once per draft position plus the bonus.
+        let samples = toks(&[10, 11, 12, 99]);
+        let mut calls = 0;
+        let step = spec_accept_with(&draft, |j| {
+            calls += 1;
+            samples[j]
+        });
+        assert_eq!(
+            step,
+            SpecAccept {
+                accepted: 3,
+                next: Some(samples[3])
+            }
+        );
+        assert_eq!(calls, 4);
+        // Mismatch mid-draft: accepted prefix + replacement, tail dropped.
+        let samples = toks(&[10, 77, 0, 0]);
+        let step = spec_accept_with(&draft, |j| samples[j]);
+        assert_eq!(
+            step,
+            SpecAccept {
+                accepted: 1,
+                next: Some(samples[1])
+            }
+        );
+        // Mismatch at the first position.
+        let samples = toks(&[77, 0, 0, 0]);
+        let step = spec_accept_with(&draft, |j| samples[j]);
+        assert_eq!(
+            step,
+            SpecAccept {
+                accepted: 0,
+                next: Some(samples[0])
+            }
+        );
+        // Empty draft: just the bonus call.
+        let step = spec_accept_with(&[], |j| samples[j]);
+        assert_eq!(
+            step,
+            SpecAccept {
+                accepted: 0,
+                next: Some(samples[0])
+            }
+        );
+    }
+
+    #[test]
     fn stop_helpers() {
         let stops = vec!["<|im_end|>".to_string(), "STOP".to_string()];
         assert_eq!(find_stop("hello STOP world", &stops), Some(6));
@@ -1629,6 +1949,22 @@ mod tests {
         assert!(validate_sampler(&sp).is_err());
         sp.repeat_last_n = 64;
         sp.dry_base = 1.0;
+        assert!(validate_sampler(&sp).is_err());
+        // Speculative decoding is greedy-only and needs positive knobs.
+        let mut sp = SamplerParams::default();
+        sp.speculative = Some(SpeculativeParams::default());
+        assert!(validate_sampler(&sp).is_err()); // default temp 0.8
+        sp.temperature = 0.0;
+        assert!(validate_sampler(&sp).is_ok());
+        sp.speculative = Some(SpeculativeParams {
+            ngram: 0,
+            max_draft: 8,
+        });
+        assert!(validate_sampler(&sp).is_err());
+        sp.speculative = Some(SpeculativeParams {
+            ngram: 8,
+            max_draft: 0,
+        });
         assert!(validate_sampler(&sp).is_err());
     }
 

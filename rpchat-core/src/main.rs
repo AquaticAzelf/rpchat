@@ -29,12 +29,12 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use rpchat_core::{Engine, EngineConfig, FlashAttn, KvType, SamplerParams};
+use rpchat_core::{Engine, EngineConfig, FlashAttn, KvType, SamplerParams, SpeculativeParams};
 
 const USAGE: &str = "usage: rpchat-test --model PATH (--prompt TEXT | --prompt-file PATH | --chat | --bench) \
 [--system TEXT] [--max-tokens N] [--ctx N] [--threads N] [--gpu-layers N] \
 [--batch N] [--ubatch N] [--flash-attn auto|on|off] [--kv-type f16|q8_0|f32] \
-[--offload-kqv true|false] [--mlock true|false] [--bench-runs N] \
+[--offload-kqv true|false] [--mlock true|false] [--bench-runs N] [--speculative N] \
 [--temp F] [--top-p F] [--min-p F] [--seed N] [--stop TEXT ...] \
 [--repeat-penalty F] [--repeat-last-n N] [--freq-penalty F] [--present-penalty F] \
 [--dry-multiplier F] [--dry-base F] [--dry-allowed-len N]";
@@ -152,6 +152,15 @@ fn parse_args() -> Result<Args, String> {
                 engine.offload_kqv = parse_bool(&take_value("--offload-kqv")?, "--offload-kqv")?
             }
             "--mlock" => engine.use_mlock = parse_bool(&take_value("--mlock")?, "--mlock")?,
+            "--speculative" => {
+                let n: usize = take_value("--speculative")?
+                    .parse()
+                    .map_err(|_| "--speculative must be a positive integer".to_string())?;
+                sampler.speculative = Some(SpeculativeParams {
+                    max_draft: n,
+                    ..SpeculativeParams::default()
+                });
+            }
             "--temp" => {
                 sampler.temperature = take_value("--temp")?
                     .parse()
