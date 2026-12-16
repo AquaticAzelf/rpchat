@@ -243,6 +243,17 @@
           <textarea id="charFirstMessage" class="text-input" rows="2" placeholder="First message they open with"></textarea>
         </label>
         <div class="character-helper">
+          <input id="characterSteer" class="text-input" type="text" placeholder="Steer (optional) — e.g. richer lore, colder, lewder, more playful" autocomplete="off" aria-label="Improvement direction" list="steerOptions">
+          <datalist id="steerOptions">
+            <option value="deeper backstory and lore"></option>
+            <option value="richer personality, more contradictions"></option>
+            <option value="lewder, more forward"></option>
+            <option value="colder, more guarded"></option>
+            <option value="more playful and teasing"></option>
+            <option value="darker, more menacing"></option>
+            <option value="funnier, sharper wit"></option>
+            <option value="more detailed world and setting"></option>
+          </datalist>
           <button id="generateCharacterBtn" type="button" class="btn btn-secondary btn-small" title="Let the local model draft a character from what you have so far">
             <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v3"/><path d="M18.4 5.6 16.3 7.7"/><path d="M21 12h-3"/><path d="M18.4 18.4l-2.1-2.1"/><path d="M12 21v-3"/><path d="M5.6 18.4l2.1-2.1"/><path d="M3 12h3"/><path d="M5.6 5.6l2.1 2.1"/></svg>
             <span>Generate</span>

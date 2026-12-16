@@ -1611,14 +1611,19 @@ async function characterHelper(mode) {
   };
   const system =
     "You are a roleplay character designer. Reply with ONE JSON object only, keys: name, persona, setting, first_message. No prose outside the JSON.";
+  const steer = ($("characterSteer")?.value || "").trim();
+  const steerLine = steer ? "\nDirection: " + steer : "";
   const prompt =
     mode === "improve"
-      ? "Improve this roleplay character. Keep its identity, sharpen persona (max 120 words), setting and first message.\nCurrent: " +
+      ? "Improve this roleplay character. Keep its identity, sharpen persona (max 120 words), setting and first message." +
+        steerLine +
+        "\nCurrent: " +
         JSON.stringify(fields)
       : "Invent an original roleplay character" +
         (fields.name ? " named " + fields.name : "") +
         (fields.setting ? " in this setting: " + fields.setting : "") +
         (fields.persona ? ". Rough idea: " + fields.persona : "") +
+        steerLine +
         ". persona max 120 words; first_message opens the scene in character.";
   note.hidden = false;
   note.textContent = "Drafting with the local model…";
