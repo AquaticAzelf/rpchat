@@ -205,12 +205,15 @@ impl Default for Config {
             port: 8787,
             host: "127.0.0.1".to_string(),
             ctx: 16384,
-            threads: 0,
+            // Design default: physical cores - 1. `--threads 0` still
+            // means "let the core / llama.cpp decide".
+            threads: rpchat_core::default_thread_count() as u32,
             gpu_layers: 0,
             batch: 0,
             ubatch: 0,
-            flash_attn: rpchat_core::FlashAttn::Auto,
-            kv_type: rpchat_core::KvType::F16,
+            // Design defaults: flash attention on, q8_0 KV cache.
+            flash_attn: rpchat_core::FlashAttn::Enabled,
+            kv_type: rpchat_core::KvType::Q8_0,
             offload_kqv: true,
             mlock: false,
             kv_save_interval_secs: 60,
@@ -226,9 +229,10 @@ fn usage() -> &'static str {
     "usage: rpchat-server --model PATH [--port N] [--host ADDR] [--allow-remote] [--ctx N] [--threads N] [--gpu-layers N] \
 [--batch N] [--ubatch N] [--flash-attn auto|on|off] [--kv-type f16|q8_0|f32] [--offload-kqv true|false] \
 [--mlock true|false] [--kv-save-interval-secs N] [--frontend DIR] [--data-dir DIR]\n\
-     \x20 defaults: --port 8787 --host 127.0.0.1 --ctx 16384 --threads 0 (core default) --gpu-layers 0 (CPU) \
---batch 0 --ubatch 0 (core defaults) --flash-attn auto --kv-type f16 --offload-kqv true --mlock false \
+     \x20 defaults: --port 8787 --host 127.0.0.1 --ctx 16384 --threads (physical cores - 1) --gpu-layers 0 (CPU) \
+--batch 0 --ubatch 0 (core defaults) --flash-attn on --kv-type q8_0 --offload-kqv true --mlock false \
 --kv-save-interval-secs 60 --data-dir ./app-data\n\
+     \x20 --threads 0 lets the core / llama.cpp choose\n\
      \x20 --host is loopback-only unless --allow-remote is passed (the API has no auth)\n\
      \x20 --kv-save-interval-secs 0 disables per-turn KV saves (history replays on restart)\n\
      \x20 --gpu-layers only offloads in a --features vulkan build (see /api/health)\n\
@@ -2389,7 +2393,7 @@ mod tests {
         assert_eq!(cfg.port, 8787);
         assert_eq!(cfg.host, "127.0.0.1");
         assert_eq!(cfg.ctx, 16384);
-        assert_eq!(cfg.threads, 0);
+        assert_eq!(cfg.threads, rpchat_core::default_thread_count() as u32);
         assert_eq!(cfg.gpu_layers, 0);
         assert_eq!(cfg.kv_save_interval_secs, 60);
         assert!(!cfg.allow_remote);

@@ -116,6 +116,81 @@ impl KvType {
     }
 }
 
+/// Number of physical CPU cores, best effort.
+///
+/// Windows asks the OS directly (`GetLogicalProcessorInformationEx`,
+/// RelationProcessorCore); elsewhere the logical count is halved when it
+/// is even (an SMT heuristic) and used as-is otherwise. Never 0.
+pub fn physical_core_count() -> usize {
+    #[cfg(windows)]
+    {
+        if let Some(n) = windows_physical_cores() {
+            return n;
+        }
+    }
+    let logical = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    if logical > 2 && logical % 2 == 0 {
+        logical / 2
+    } else {
+        logical
+    }
+}
+
+/// Default worker thread count for inference: physical cores - 1 (at
+/// least 1), the design default. Explicit `--threads 0` still means "let
+/// the core / llama.cpp decide".
+pub fn default_thread_count() -> usize {
+    physical_core_count().saturating_sub(1).max(1)
+}
+
+#[cfg(windows)]
+fn windows_physical_cores() -> Option<usize> {
+    // Minimal kernel32 FFI: the first call sizes the buffer, the second
+    // fills it. Every record starts with a u32 relationship + u32 size
+    // header, followed by a relationship-specific payload we do not read.
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLogicalProcessorInformationEx(
+            relationship_type: u32,
+            buffer: *mut core::ffi::c_void,
+            returned_length: *mut u32,
+        ) -> i32;
+    }
+    const RELATION_PROCESSOR_CORE: u32 = 0;
+    let mut len: u32 = 0;
+    // Expected to fail with ERROR_INSUFFICIENT_BUFFER while sizing.
+    unsafe {
+        GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, std::ptr::null_mut(), &mut len);
+    }
+    if len == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; len as usize];
+    let ok = unsafe {
+        GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, buf.as_mut_ptr().cast(), &mut len)
+    };
+    if ok == 0 {
+        return None;
+    }
+    let len = len as usize;
+    let mut cores = 0usize;
+    let mut off = 0usize;
+    while off + 8 <= len {
+        let relationship = u32::from_le_bytes(buf[off..off + 4].try_into().ok()?);
+        let size = u32::from_le_bytes(buf[off + 4..off + 8].try_into().ok()?) as usize;
+        if size < 8 || off + size > len {
+            break;
+        }
+        if relationship == RELATION_PROCESSOR_CORE {
+            cores += 1;
+        }
+        off += size;
+    }
+    (cores > 0).then_some(cores)
+}
+
 /// Context-size / threading / offload options taken at model load time.
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
@@ -152,9 +227,13 @@ impl Default for EngineConfig {
             n_batch: 512,
             n_ubatch: 0,
             gpu_layers: 0,
-            flash_attn: FlashAttn::Auto,
-            type_k: KvType::F16,
-            type_v: KvType::F16,
+            // Design defaults (docs/superpowers/specs/
+            // 2026-12-16-rp-chat-app-design.md): flash attention on and a
+            // q8_0 KV cache. Auto/Enabled differ only on backends that
+            // support flash attention; q8_0 roughly halves KV memory.
+            flash_attn: FlashAttn::Enabled,
+            type_k: KvType::Q8_0,
+            type_v: KvType::Q8_0,
             offload_kqv: true,
             use_mlock: false,
         }
@@ -2144,6 +2223,21 @@ mod tests {
             system_prefix_len(&[ChatMsg::user("x"), ChatMsg::system("s")]),
             0
         );
+    }
+
+    #[test]
+    fn cpu_defaults_are_design_aligned() {
+        let cfg = EngineConfig::default();
+        assert_eq!(cfg.flash_attn, FlashAttn::Enabled);
+        assert_eq!((cfg.type_k, cfg.type_v), (KvType::Q8_0, KvType::Q8_0));
+        // Physical cores never exceed the logical count; the thread
+        // default is physical - 1, at least 1.
+        let logical = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let physical = physical_core_count();
+        assert!(physical >= 1 && physical <= logical);
+        assert_eq!(default_thread_count(), physical.saturating_sub(1).max(1));
     }
 
     #[test]
