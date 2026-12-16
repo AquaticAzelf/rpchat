@@ -1773,6 +1773,28 @@ async fn continue_chat(
     gen_action(state, req, GenKind::Continue).await
 }
 
+/// Clamp a requested keep count to the stored history and apply it.
+/// Returns the effective keep count (also the core truncate target).
+fn truncate_history(entry: &mut SessionEntry, keep_messages: usize) -> usize {
+    let keep = keep_messages.min(entry.history.len());
+    entry.history.truncate(keep);
+    keep
+}
+
+/// Post-replay bookkeeping for a truncation: the persisted KV prefix is
+/// stale, the timestamp advances, and the entry is written back. Returns
+/// the wire form of the kept messages. Testable without a model (the core
+/// replay itself is the only Engine-bound part).
+fn finish_truncate(data_dir: &Path, entry: &mut SessionEntry) -> Value {
+    // Truncation makes any persisted KV prefix stale (E3 invalidation).
+    remove_kv_state(data_dir, &entry.id);
+    entry.updated_ms = now_millis();
+    if let Err(e) = persist_session(data_dir, entry) {
+        eprintln!("warning: persist session {}: {e}", entry.id);
+    }
+    messages_json(&entry.history)
+}
+
 async fn truncate_chat(
     State(state): State<AppState>,
     Json(req): Json<TruncateRequest>,
@@ -1780,32 +1802,51 @@ async fn truncate_chat(
     if req.session_id.trim().is_empty() {
         return Err(err_response(StatusCode::BAD_REQUEST, "session_id must not be empty"));
     }
-    let mut map = lock_sessions(&state.sessions);
-    let Some(entry) = map.get_mut(&req.session_id) else {
-        return Err(err_response(StatusCode::NOT_FOUND, "unknown session_id"));
-    };
-    let keep = req.keep_messages.min(entry.history.len());
-    entry.history.truncate(keep);
-    // Rebuild KV from the kept prefix when a core session exists; with
-    // none, the lazy rebuild on next generation sees the truncated
-    // history. A failed replay drops the core (next turn retries).
-    let mut core_failed = false;
-    if let Some(core) = entry.core.as_mut() {
-        if let Err(e) = core.truncate(keep) {
-            eprintln!("warning: core truncate for {}: {e}", entry.id);
-            core_failed = true;
+    // Same discipline as generation: take the entry out of the map, then
+    // run the CPU-bound KV replay on the blocking pool under the
+    // generation gate. Holding the sessions mutex through the replay (or
+    // racing a decode) would stall every other request.
+    let mut entry = {
+        let mut map = lock_sessions(&state.sessions);
+        match map.remove(&req.session_id) {
+            Some(e) => e,
+            None => return Err(err_response(StatusCode::NOT_FOUND, "unknown session_id")),
         }
-    }
-    if core_failed {
-        entry.core = None;
-    }
-    // Truncation makes any persisted KV prefix stale (E3 invalidation).
-    remove_kv_state(&state.data_dir, &req.session_id);
-    entry.updated_ms = now_millis();
-    if let Err(e) = persist_session(&state.data_dir, entry) {
-        eprintln!("warning: persist session {}: {e}", entry.id);
-    }
-    Ok(Json(json!({ "messages": messages_json(&entry.history) })))
+    };
+    let keep = truncate_history(&mut entry, req.keep_messages);
+    let core = entry.core.take();
+    let id = entry.id.clone();
+    let gate = state.gate.clone();
+    let joined = {
+        let _gate = gate.lock().await;
+        tokio::task::spawn_blocking(move || {
+            let mut core = core;
+            let mut failed = false;
+            if let Some(c) = core.as_mut() {
+                if let Err(e) = c.truncate(keep) {
+                    eprintln!("warning: core truncate for {id}: {e}");
+                    failed = true;
+                }
+            }
+            if failed {
+                core = None;
+            }
+            core
+        })
+        .await
+    };
+    // A failed replay drops the core (the next turn retries); a panicked
+    // task loses the core too but keeps the persisted history.
+    entry.core = match joined {
+        Ok(core) => core,
+        Err(e) => {
+            eprintln!("warning: truncate task for {} failed: {e}", entry.id);
+            None
+        }
+    };
+    let messages = finish_truncate(&state.data_dir, &mut entry);
+    lock_sessions(&state.sessions).insert(req.session_id.clone(), entry);
+    Ok(Json(json!({ "messages": messages })))
 }
 
 async fn reset_session(
@@ -2012,6 +2053,27 @@ mod tests {
         }
     }
 
+    /// Unique scratch dir under the system temp dir with the server's data
+    /// layout (characters/sessions/states); cleaned by the caller.
+    fn test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rpchat-test-{}-{tag}-{}",
+            std::process::id(),
+            now_nanos()
+        ));
+        for sub in ["characters", "sessions", "states"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        dir
+    }
+
+    fn stored(role: &str, content: &str) -> StoredMessage {
+        StoredMessage {
+            role: role.to_string(),
+            content: content.to_string(),
+        }
+    }
+
     #[test]
     fn note_token_send_sets_cancel_only_on_failure() {
         let flag = AtomicBool::new(false);
@@ -2062,6 +2124,54 @@ mod tests {
         assert!(!kv_save_due(5_000, 1_000, KV_SAVE_DEBOUNCE_MS));
         // 0 disables per-turn saves entirely, even the first.
         assert!(!kv_save_due(0, 1_000, 0));
+    }
+
+    #[test]
+    fn truncate_history_clamps_and_applies() {
+        let mut entry = SessionEntry {
+            id: "s-1".into(),
+            character: card("", "Mira"),
+            history: vec![stored("user", "a"), stored("assistant", "b"), stored("user", "c")],
+            sampler: SamplerWire::default(),
+            updated_ms: 0,
+            core: None,
+            last_kv_save_ms: 0,
+        };
+        assert_eq!(truncate_history(&mut entry, 99), 3);
+        assert_eq!(entry.history.len(), 3);
+        assert_eq!(truncate_history(&mut entry, 2), 2);
+        assert_eq!(entry.history.len(), 2);
+        assert_eq!(truncate_history(&mut entry, 0), 0);
+        assert!(entry.history.is_empty());
+    }
+
+    #[test]
+    fn finish_truncate_persists_history_and_drops_kv() {
+        let dir = test_dir("truncate");
+        let id = "s-truncate-1";
+        let mut entry = SessionEntry {
+            id: id.to_string(),
+            character: card("mira", "Mira"),
+            history: vec![stored("user", "one"), stored("assistant", "two")],
+            sampler: SamplerWire::default(),
+            updated_ms: 0,
+            core: None,
+            last_kv_save_ms: 0,
+        };
+        persist_session(&dir, &entry).unwrap();
+        std::fs::write(kv_state_path(&dir, id), b"blob").unwrap();
+        std::fs::write(kv_meta_path(&dir, id), b"{}").unwrap();
+        truncate_history(&mut entry, 1);
+        let messages = finish_truncate(&dir, &mut entry);
+        assert_eq!(messages.as_array().unwrap().len(), 1);
+        assert!(entry.updated_ms > 0);
+        assert!(!kv_state_path(&dir, id).exists());
+        assert!(!kv_meta_path(&dir, id).exists());
+        let on_disk: StoredSession =
+            serde_json::from_str(&std::fs::read_to_string(session_path(&dir, id)).unwrap()).unwrap();
+        assert_eq!(on_disk.messages.len(), 1);
+        assert_eq!(on_disk.messages[0].content, "one");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
