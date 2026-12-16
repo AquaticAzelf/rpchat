@@ -32,6 +32,8 @@ const charFirstMessage = $("charFirstMessage");
 const bannerName = $("bannerName");
 const bannerSetting = $("bannerSetting");
 const bannerMonogram = $("bannerMonogram");
+const settingsModal = $("settingsModal");
+const settingsBtn = $("settingsBtn");
 
 const PRESET_KEY = "rpchat.presets.v1";
 const WORLDINFO_KEY = "rpchat.worldinfo.v1";
@@ -725,25 +727,30 @@ function removeAssistantActions() {
     .forEach((el) => el.remove());
 }
 
+// Signature move, half two: every entry is a dialogue box under a speaker
+// name plate that re-identifies per speaker - the character's name for the
+// assistant, "You" for the user.
 function buildMessage(roleLabel, text, isUser) {
-  const root = document.createElement("div");
+  const root = document.createElement("article");
   root.className = "msg" + (isUser ? " user" : " assistant");
   root.dataset.msgIndex = String(realMessages().length);
 
-  const avatar = document.createElement("div");
-  avatar.className = "msg-avatar" + (isUser ? " user" : "");
-  avatar.setAttribute("aria-hidden", "true");
-  avatar.textContent = isUser ? "You" : initials(roleLabel);
+  const plate = document.createElement("div");
+  plate.className = "msg-plate";
+  const role = document.createElement("span");
+  role.className = "msg-role";
+  role.textContent = isUser ? "You" : roleLabel || "Assistant";
+  plate.append(role);
 
+  const box = document.createElement("div");
+  box.className = "msg-box";
   const main = document.createElement("div");
   main.className = "msg-main";
-  const role = document.createElement("div");
-  role.className = "msg-role";
-  role.textContent = roleLabel;
   const body = document.createElement("div");
   body.className = "msg-body";
   body.textContent = text;
-  main.append(role, body);
+  main.append(body);
+  box.append(main);
 
   if (isUser) {
     const wrap = document.createElement("div");
@@ -756,7 +763,7 @@ function buildMessage(roleLabel, text, isUser) {
     main.append(wrap);
   }
 
-  root.append(avatar, main);
+  root.append(plate, box);
   return { root, main, body };
 }
 
@@ -851,7 +858,7 @@ function attachAssistantActions(refs) {
 }
 
 function rebuildTranscript(messages, assistantLabel) {
-  transcript.replaceChildren(makeEmptyState());
+  transcript.replaceChildren();
   let lastAssistant = null;
   (messages || []).forEach((m) => {
     const role = String(m.role || "");
@@ -864,7 +871,10 @@ function rebuildTranscript(messages, assistantLabel) {
     transcript.append(refs.root);
   });
   if (lastAssistant) attachAssistantActions(lastAssistant);
-  if (!realMessages().length) renderGreeting();
+  if (!realMessages().length) {
+    transcript.append(makeEmptyState());
+    renderGreeting();
+  }
   reindexMessages();
   scrollTranscript(true);
 }
@@ -1079,32 +1089,75 @@ messageInput.addEventListener("input", updateControls);
 
 // ----------------------------------------------------------------- sessions
 
+// Signature move, half one: chat history as VN save-slot cards - slot
+// number, character monogram, title, line count and timestamp.
+function formatSlotTime(ms) {
+  const n = Number(ms);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  const date = new Date(n);
+  if (Number.isNaN(date.getTime())) return "";
+  const now = new Date();
+  if (date.toDateString() === now.toDateString()) {
+    return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  }
+  return date.toLocaleDateString([], { month: "short", day: "numeric" });
+}
+
 function renderSessions() {
   sessionList.replaceChildren();
+  const countEl = $("sessionsCount");
+  if (countEl) countEl.textContent = sessionsCache.length ? String(sessionsCache.length) : "";
   if (!sessionsCache.length) {
     const li = document.createElement("li");
     li.className = "session-empty";
-    li.textContent = "No chats yet";
+    li.textContent = "No save slots yet";
     sessionList.append(li);
     return;
   }
-  sessionsCache.forEach((s) => {
+  sessionsCache.forEach((s, index) => {
     const li = document.createElement("li");
-    li.className = "session-row";
+    li.className = "slot-row";
 
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = "session-item" + (String(s.id) === String(sessionId || "") ? " active" : "");
+    const active = String(s.id) === String(sessionId || "");
+    btn.className = "session-item" + (active ? " active" : "");
+    if (active) btn.setAttribute("aria-current", "true");
+
+    const no = document.createElement("span");
+    no.className = "slot-no";
+    no.setAttribute("aria-hidden", "true");
+    no.textContent = String(index + 1).padStart(2, "0");
+
+    const mono = document.createElement("span");
+    mono.className = "monogram monogram-small slot-mono";
+    mono.setAttribute("aria-hidden", "true");
+    mono.textContent = initials(s.name || "Untitled");
+
+    const text = document.createElement("span");
+    text.className = "slot-text";
     const nm = document.createElement("span");
     nm.className = "session-name";
     nm.textContent = s.name || "Untitled chat";
+    const meta = document.createElement("span");
+    meta.className = "slot-meta";
     const count = document.createElement("span");
     count.className = "session-count";
-    count.textContent = String(s.messages != null ? s.messages : 0);
-    btn.append(nm, count);
+    const lines = Number(s.messages != null ? s.messages : 0) || 0;
+    count.textContent = lines + (lines === 1 ? " line" : " lines");
+    meta.append(no, count);
+    const time = formatSlotTime(s.updated_ms);
+    if (time) {
+      const t = document.createElement("span");
+      t.className = "slot-time";
+      t.textContent = time;
+      meta.append(t);
+    }
+    text.append(nm, meta);
+    btn.append(mono, text);
     btn.addEventListener("click", () => loadSession(s.id));
 
-    const del = makeButton("icon-btn", ICON_PATHS.x, "", "Delete chat " + (s.name || ""));
+    const del = makeButton("icon-btn slot-del", ICON_PATHS.x, "", "Delete chat " + (s.name || ""));
     del.addEventListener("click", async (event) => {
       event.stopPropagation();
       await deleteSession(s.id);
@@ -1371,6 +1424,53 @@ $("importChatInput").addEventListener("change", async (event) => {
   }
 });
 
+// ---------------------------------------------------------- settings modal
+
+const settingsTabs = Array.from(settingsModal.querySelectorAll('[role="tab"]'));
+const settingsPanels = settingsTabs.map((tab) => $(tab.getAttribute("aria-controls")));
+
+function selectSettingsTab(tab, focus) {
+  settingsTabs.forEach((t, i) => {
+    const selected = t === tab;
+    t.setAttribute("aria-selected", selected ? "true" : "false");
+    t.tabIndex = selected ? 0 : -1;
+    if (settingsPanels[i]) settingsPanels[i].hidden = !selected;
+  });
+  if (focus) tab.focus();
+}
+
+settingsTabs.forEach((tab, i) => {
+  tab.addEventListener("click", () => selectSettingsTab(tab, false));
+  tab.addEventListener("keydown", (event) => {
+    let next = null;
+    if (event.key === "ArrowRight") next = settingsTabs[(i + 1) % settingsTabs.length];
+    else if (event.key === "ArrowLeft") next = settingsTabs[(i - 1 + settingsTabs.length) % settingsTabs.length];
+    else if (event.key === "Home") next = settingsTabs[0];
+    else if (event.key === "End") next = settingsTabs[settingsTabs.length - 1];
+    if (next) {
+      event.preventDefault();
+      selectSettingsTab(next, true);
+    }
+  });
+});
+
+function openSettings() {
+  if (!settingsModal.open) settingsModal.showModal();
+  const active =
+    settingsTabs.find((t) => t.getAttribute("aria-selected") === "true") ||
+    settingsTabs[0];
+  selectSettingsTab(active, true);
+}
+
+settingsBtn.addEventListener("click", openSettings);
+$("settingsClose").addEventListener("click", () => settingsModal.close());
+settingsModal.addEventListener("click", (event) => {
+  if (event.target === settingsModal) settingsModal.close();
+});
+settingsModal.addEventListener("close", () => settingsBtn.focus());
+
+selectSettingsTab(settingsTabs[0], false);
+
 // --------------------------------------------------------------- shortcuts
 
 const shortcutsPopover = $("shortcutsPopover");
@@ -1390,6 +1490,8 @@ $("shortcutsClose").addEventListener("click", () => {
 });
 
 document.addEventListener("keydown", (event) => {
+  // The settings dialog owns Esc and focus while it is open.
+  if (settingsModal.open) return;
   if (event.key === "Escape") {
     if (!shortcutsPopover.hidden) {
       setShortcutsOpen(false);
