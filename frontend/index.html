@@ -13,7 +13,7 @@
   <aside class="rail rail-left" aria-label="Save slots and characters">
     <div class="brand-block">
       <div class="brand-row">
-        <svg class="app-mark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3h8l3 7H5Z"/><path d="M12 10v6"/><path d="M12 16v3"/><path d="M7 21h10"/><path d="M12 21v-2"/><circle cx="12" cy="13" r="1.6" fill="#ec7a5c" stroke="none"/></svg>
+        <svg class="app-mark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 18h5c2.6 0 3.8-1.4 3.8-4v-2.6c0-2.6 1.4-4 4-4H21"/><circle cx="3.6" cy="18" r="2"/><circle cx="12" cy="12.7" r="2"/><circle cx="20.4" cy="7.4" r="2"/><circle cx="20.4" cy="7.4" r="0.8" fill="#ff5a1f" stroke="none"/></svg>
         <div class="brand-text">
           <span class="wordmark">rpchat</span>
           <span class="brand-sub">Local roleplay chat</span>
@@ -100,18 +100,18 @@
     <main class="main">
       <div id="transcript" class="transcript" role="log" aria-live="polite" aria-label="Transcript">
         <div id="emptyState" class="empty-hero empty-state">
-          <svg class="empty-scene" viewBox="0 0 200 110" aria-hidden="true" focusable="false">
-            <path d="M100 12c23 0 40 17 40 39v37H60V51c0-22 17-39 40-39Z" fill="none" stroke="currentColor" stroke-width="1.6"/>
-            <path d="M100 12v76M60 50h80" stroke="currentColor" stroke-width="1.1" opacity="0.45"/>
-            <path d="M113 30a12 12 0 1 0 11 19 10.5 10.5 0 0 1-11-19Z" fill="none" stroke="currentColor" stroke-width="1.6"/>
-            <circle cx="83" cy="33" r="1.4" fill="currentColor" opacity="0.7"/>
-            <circle cx="80" cy="66" r="1.1" fill="currentColor" opacity="0.5"/>
-            <path d="M38 96h124" stroke="currentColor" stroke-width="1.4" opacity="0.55"/>
-            <path d="M84 96V80c6-4 12-4 16-1 4-3 10-3 16 1v16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
-            <path d="M100 79v17" stroke="currentColor" stroke-width="1.3"/>
-            <path d="M62 96V79" stroke="currentColor" stroke-width="1.6"/>
-            <path d="M57 79h10" stroke="currentColor" stroke-width="1.6"/>
-            <circle class="scene-accent" cx="62" cy="74" r="3.2" fill="#ec7a5c"/>
+          <svg class="empty-scene" viewBox="0 0 220 116" aria-hidden="true" focusable="false">
+            <path class="scene-line" pathLength="1" d="M8 92h48c12 0 20-8 20-20V58c0-12 8-20 20-20h116" fill="none" stroke="currentColor" stroke-width="1.6"/>
+            <path class="scene-line scene-line-alt" pathLength="1" d="M8 34h36c12 0 20 8 20 20v10" fill="none" stroke="currentColor" stroke-width="1.6" opacity="0.5"/>
+            <path d="M196 72v28M34 8v18" stroke="currentColor" stroke-width="1.6" opacity="0.3"/>
+            <circle cx="8" cy="92" r="3.6" fill="none" stroke="currentColor" stroke-width="1.6"/>
+            <circle cx="56" cy="72" r="3.6" fill="none" stroke="currentColor" stroke-width="1.6"/>
+            <circle cx="76" cy="38" r="5.2" fill="none" stroke="currentColor" stroke-width="1.6"/>
+            <circle cx="76" cy="38" r="2" fill="none" stroke="currentColor" stroke-width="1.6"/>
+            <circle cx="132" cy="38" r="3.6" fill="none" stroke="currentColor" stroke-width="1.6"/>
+            <circle cx="164" cy="38" r="3.6" fill="none" stroke="currentColor" stroke-width="1.6"/>
+            <circle cx="196" cy="38" r="3.6" fill="none" stroke="currentColor" stroke-width="1.6"/>
+            <circle class="scene-accent" cx="196" cy="72" r="4" fill="#ff5a1f"/>
           </svg>
           <h2 class="empty-title">Roleplay chat with your own character</h2>
           <p class="empty-sub">Open a save slot, pick a face, or write the first line of a new scene</p>
@@ -198,6 +198,28 @@
           <span class="sampler-spacer" aria-hidden="true"></span>
           <input id="maxTokens" class="number-input wide" type="number" min="1" max="4096" step="1" value="256">
         </div>
+        <details class="sampler-advanced">
+          <summary class="field-label">Advanced</summary>
+          <div class="field sampler-row">
+            <label class="field-label" for="repeatPenaltyRange">Repeat penalty</label>
+            <input id="repeatPenaltyRange" type="range" min="1" max="1.5" step="0.05" value="1">
+            <input id="repeatPenaltyNumber" class="number-input" type="number" min="1" max="1.5" step="0.05" value="1" aria-label="Repeat penalty value">
+          </div>
+          <div class="field sampler-row">
+            <label class="field-label" for="repeatLastN">Repeat last n</label>
+            <input id="repeatLastN" class="number-input wide" type="number" min="0" max="256" step="8" value="64">
+          </div>
+          <div class="field sampler-row">
+            <label class="field-label" for="dryMultiplierRange">DRY</label>
+            <input id="dryMultiplierRange" type="range" min="0" max="2" step="0.1" value="0">
+            <input id="dryMultiplierNumber" class="number-input" type="number" min="0" max="2" step="0.1" value="0" aria-label="DRY multiplier value">
+          </div>
+          <div class="field sampler-row">
+            <label class="field-label" for="dryBaseRange">DRY base</label>
+            <input id="dryBaseRange" type="range" min="1" max="3" step="0.05" value="1.75">
+            <input id="dryBaseNumber" class="number-input" type="number" min="1" max="3" step="0.05" value="1.75" aria-label="DRY base value">
+          </div>
+        </details>
         <p class="hint">Applied to the next message. Named presets live in the Presets tab.</p>
       </div>
     </section>
@@ -220,6 +242,17 @@
           <span class="field-label">First message</span>
           <textarea id="charFirstMessage" class="text-input" rows="2" placeholder="First message they open with"></textarea>
         </label>
+        <div class="character-helper">
+          <button id="generateCharacterBtn" type="button" class="btn btn-secondary btn-small" title="Let the local model draft a character from what you have so far">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v3"/><path d="M18.4 5.6 16.3 7.7"/><path d="M21 12h-3"/><path d="M18.4 18.4l-2.1-2.1"/><path d="M12 21v-3"/><path d="M5.6 18.4l2.1-2.1"/><path d="M3 12h3"/><path d="M5.6 5.6l2.1 2.1"/></svg>
+            <span>Generate</span>
+          </button>
+          <button id="improveCharacterBtn" type="button" class="btn btn-secondary btn-small" title="Let the local model sharpen the current fields">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+            <span>Improve</span>
+          </button>
+          <span id="characterHelperNote" class="hint" hidden></span>
+        </div>
         <div class="character-actions">
           <button id="newCharacterBtn" type="button" class="btn btn-secondary btn-small">
             <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="M12 5v14"/></svg>
@@ -251,6 +284,19 @@
 
     <section id="displayPanel" class="tab-panel" role="tabpanel" aria-labelledby="tabDisplay" tabindex="0" hidden>
       <div class="settings-section">
+        <div class="field">
+          <span class="field-label" id="themeLabel">Theme</span>
+          <div class="theme-row" role="radiogroup" aria-labelledby="themeLabel">
+            <button type="button" class="theme-swatch" data-accent="orange" role="radio" aria-checked="true" aria-label="Orange"><i style="background:#ff5a1f"></i></button>
+            <button type="button" class="theme-swatch" data-accent="cyan" role="radio" aria-checked="false" aria-label="Cyan"><i style="background:#35c9d8"></i></button>
+            <button type="button" class="theme-swatch" data-accent="lime" role="radio" aria-checked="false" aria-label="Lime"><i style="background:#a8d84a"></i></button>
+            <button type="button" class="theme-swatch" data-accent="magenta" role="radio" aria-checked="false" aria-label="Magenta"><i style="background:#e85ac0"></i></button>
+            <button type="button" class="theme-swatch" data-accent="violet" role="radio" aria-checked="false" aria-label="Violet"><i style="background:#9b8cff"></i></button>
+            <button type="button" class="theme-swatch" data-accent="blue" role="radio" aria-checked="false" aria-label="Blue"><i style="background:#5b8cff"></i></button>
+            <button type="button" class="theme-swatch" data-accent="teal" role="radio" aria-checked="false" aria-label="Teal"><i style="background:#4fd8b8"></i></button>
+            <button type="button" class="theme-swatch" data-accent="gold" role="radio" aria-checked="false" aria-label="Gold"><i style="background:#e8c24a"></i></button>
+          </div>
+        </div>
         <label class="field">
           <span class="field-label">Density</span>
           <select id="densitySelect" class="text-input">
@@ -267,6 +313,27 @@
           <input id="autoScrollToggle" type="checkbox" checked>
           <span>Auto-scroll</span>
         </label>
+        <label class="check-row">
+          <input id="showStatsToggle" type="checkbox" checked>
+          <span>Show reply stats</span>
+        </label>
+        <label class="check-row">
+          <input id="reduceMotionToggle" type="checkbox">
+          <span>Reduce motion</span>
+        </label>
+        <label class="field">
+          <span class="field-label">Chat font</span>
+          <select id="fontFamilySelect" class="text-input">
+            <option value="sans">Sans (UI)</option>
+            <option value="serif">Serif (book)</option>
+            <option value="mono">Mono (terminal)</option>
+          </select>
+        </label>
+        <div class="field sampler-row">
+          <label class="field-label" for="lineHeightRange">Line height</label>
+          <input id="lineHeightRange" type="range" min="1.3" max="1.9" step="0.05" value="1.55">
+          <span id="lineHeightValue" class="number-input wide font-size-value">1.55</span>
+        </div>
       </div>
     </section>
 

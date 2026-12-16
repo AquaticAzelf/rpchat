@@ -184,7 +184,16 @@ function needsServerText(what) {
 // ------------------------------------------------------------- display prefs
 
 const displayPrefs = Object.assign(
-  { density: "comfortable", fontSize: 15, autoScroll: true },
+  {
+    density: "comfortable",
+    fontSize: 15,
+    autoScroll: true,
+    accent: "orange",
+    fontFamily: "sans",
+    lineHeight: 1.55,
+    showStats: true,
+    reduceMotion: false,
+  },
   readStorage(DISPLAY_KEY, {}),
 );
 
@@ -201,6 +210,38 @@ function applyDisplayPrefs() {
   range.value = String(displayPrefs.fontSize);
   out.textContent = String(displayPrefs.fontSize);
   toggle.checked = !!displayPrefs.autoScroll;
+  document.documentElement.dataset.accent = displayPrefs.accent || "orange";
+  document.querySelectorAll(".theme-swatch").forEach((b) => {
+    b.setAttribute(
+      "aria-checked",
+      String(b.dataset.accent === (displayPrefs.accent || "orange")),
+    );
+  });
+  const fontStack =
+    displayPrefs.fontFamily === "serif"
+      ? "Georgia, 'Times New Roman', serif"
+      : displayPrefs.fontFamily === "mono"
+        ? "ui-monospace, 'Cascadia Mono', Consolas, monospace"
+        : "";
+  if (fontStack) {
+    document.documentElement.style.setProperty("--msg-font-family", fontStack);
+  } else {
+    document.documentElement.style.removeProperty("--msg-font-family");
+  }
+  const lh = Number(displayPrefs.lineHeight) || 1.55;
+  document.documentElement.style.setProperty("--msg-line-height", String(lh));
+  const lhRange = $("lineHeightRange");
+  const lhOut = $("lineHeightValue");
+  if (lhRange) lhRange.value = String(lh);
+  if (lhOut) lhOut.textContent = lh.toFixed(2);
+  const ff = $("fontFamilySelect");
+  if (ff) ff.value = displayPrefs.fontFamily || "sans";
+  const st = $("showStatsToggle");
+  if (st) st.checked = displayPrefs.showStats !== false;
+  const rm = $("reduceMotionToggle");
+  if (rm) rm.checked = !!displayPrefs.reduceMotion;
+  document.body.classList.toggle("hide-stats", displayPrefs.showStats === false);
+  document.body.classList.toggle("reduce-motion", !!displayPrefs.reduceMotion);
   document.body.classList.toggle("density-compact", sel.value === "compact");
   document.documentElement.style.setProperty(
     "--msg-font",
@@ -224,6 +265,29 @@ $("autoScrollToggle").addEventListener("change", (e) => {
   displayPrefs.autoScroll = e.target.checked;
   saveDisplayPrefs();
 });
+
+document.querySelectorAll(".theme-swatch").forEach((b) => {
+  b.addEventListener("click", () => {
+    displayPrefs.accent = b.dataset.accent;
+    saveDisplayPrefs();
+    applyDisplayPrefs();
+  });
+});
+
+function bindDisplayOption(id, key, reader) {
+  const el = $(id);
+  if (!el) return;
+  el.addEventListener("input", () => {
+    displayPrefs[key] = reader(el);
+    saveDisplayPrefs();
+    applyDisplayPrefs();
+  });
+}
+
+bindDisplayOption("fontFamilySelect", "fontFamily", (el) => el.value);
+bindDisplayOption("lineHeightRange", "lineHeight", (el) => parseFloat(el.value) || 1.55);
+bindDisplayOption("showStatsToggle", "showStats", (el) => el.checked);
+bindDisplayOption("reduceMotionToggle", "reduceMotion", (el) => el.checked);
 
 function scrollTranscript(force) {
   if (!displayPrefs.autoScroll) return;
@@ -281,6 +345,10 @@ function readSampler() {
     top_p: numberValue("topPNumber", 0.95),
     min_p: numberValue("minPNumber", 0.05),
     max_tokens: Number.isFinite(maxTokens) && maxTokens > 0 ? maxTokens : 256,
+    repeat_penalty: numberValue("repeatPenaltyNumber", 1.0),
+    repeat_last_n: parseInt($("repeatLastN").value, 10) || 64,
+    dry_multiplier: numberValue("dryMultiplierNumber", 0.0),
+    dry_base: numberValue("dryBaseNumber", 1.75),
   };
 }
 
@@ -299,6 +367,10 @@ function applySampler(s) {
   if (mt != null && Number.isFinite(Number(mt))) {
     $("maxTokens").value = String(mt);
   }
+  setPair("repeatPenaltyRange", "repeatPenaltyNumber", s.repeat_penalty);
+  if (s.repeat_last_n != null) $("repeatLastN").value = String(s.repeat_last_n);
+  setPair("dryMultiplierRange", "dryMultiplierNumber", s.dry_multiplier);
+  setPair("dryBaseRange", "dryBaseNumber", s.dry_base);
 }
 
 // ------------------------------------------------------------------- health
@@ -1028,7 +1100,7 @@ async function streamReply(url, payload, refs) {
   } catch (err) {
     if (stoppedByUser || (err && err.name === "AbortError")) {
       showError(
-        "Stopped — the server cancels generation when this tab disconnects",
+        "Stopped in this tab — the reply may still finish on the server and will be in the history",
       );
       addStatsNote(refs.main, "stream closed");
     } else {
@@ -1527,3 +1599,57 @@ loadCharacters();
 loadSessions();
 updateControls();
 messageInput.focus();
+
+// ------------------------------------------------- character AI helper
+async function characterHelper(mode) {
+  const note = $("characterHelperNote");
+  const fields = {
+    name: $("charName").value.trim(),
+    persona: $("charPersona").value.trim(),
+    setting: $("charSetting").value.trim(),
+    first_message: $("charFirstMessage").value.trim(),
+  };
+  const system =
+    "You are a roleplay character designer. Reply with ONE JSON object only, keys: name, persona, setting, first_message. No prose outside the JSON.";
+  const prompt =
+    mode === "improve"
+      ? "Improve this roleplay character. Keep its identity, sharpen persona (max 120 words), setting and first message.\nCurrent: " +
+        JSON.stringify(fields)
+      : "Invent an original roleplay character" +
+        (fields.name ? " named " + fields.name : "") +
+        (fields.setting ? " in this setting: " + fields.setting : "") +
+        (fields.persona ? ". Rough idea: " + fields.persona : "") +
+        ". persona max 120 words; first_message opens the scene in character.";
+  note.hidden = false;
+  note.textContent = "Drafting with the local model…";
+  try {
+    const res = await fetch("/api/generate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        prompt,
+        system,
+        max_tokens: 320,
+        sampler: Object.assign(readSampler(), { max_tokens: 320 }),
+      }),
+    });
+    if (res.status === 404) {
+      note.textContent = "AI drafting needs an updated server";
+      return;
+    }
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const data = await res.json();
+    const match = String(data.reply || "").match(/\{[\s\S]*\}/);
+    if (!match) throw new Error("no JSON in reply");
+    const c = JSON.parse(match[0]);
+    if (c.name) $("charName").value = c.name;
+    if (c.persona) $("charPersona").value = c.persona;
+    if (c.setting) $("charSetting").value = c.setting;
+    if (c.first_message) $("charFirstMessage").value = c.first_message;
+    note.textContent = "Drafted — review, then Save.";
+  } catch (err) {
+    note.textContent = "Draft failed: " + (err && err.message ? err.message : err);
+  }
+}
+$("generateCharacterBtn").addEventListener("click", () => characterHelper("generate"));
+$("improveCharacterBtn").addEventListener("click", () => characterHelper("improve"));
