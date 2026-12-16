@@ -35,8 +35,11 @@
 //!   assistant text left open ([`render_chatml_open_assistant`]) — correct
 //!   for the ChatML/Qwen target model, rebuild-fed rather than
 //!   suffix-fed when its tokenization differs from the sampled tokens.
-//! - [`Session::truncate`] / [`Session::load_history`] rebuild KV by
-//!   feed-only replay (render kept history, decode it, sample nothing).
+//! - [`Session::truncate`] rebuilds KV by feed-only replay, or (E4) drops
+//!   the tail with `llama_memory_seq_rm` when the kept render is already a
+//!   prefix of the cached tokens ([`truncate_fast_len`]).
+//!   [`Session::load_history`] always rebuilds by feed-only replay
+//!   (render kept history, decode it, sample nothing).
 //! - KV persistence (E3): [`Session::save_kv_state`] writes the cached
 //!   prefix via `llama_state_seq_save_file`; [`Session::load_kv_state`]
 //!   restores it (replacing the cache), and [`Session::set_history`]
@@ -319,6 +322,27 @@ pub fn system_prefix_len(messages: &[ChatMsg]) -> usize {
 /// non-system messages that exist.
 pub fn truncate_keep_len(non_system_len: usize, requested: usize) -> usize {
     requested.min(non_system_len)
+}
+
+/// Fast-path decision for [`Session::truncate`] (E4): given the number of
+/// cached tokens, the cached token history and the kept history's closed
+/// render, return `Some(n)` when the first `n` cached tokens are exactly
+/// the render (so the KV tail can be dropped with `seq_rm`). `None` means
+/// the caller must rebuild by replay.
+pub fn truncate_fast_len(
+    cached: usize,
+    history: &[LlamaToken],
+    rendered: &[LlamaToken],
+) -> Option<usize> {
+    let n = rendered.len();
+    let cached = cached.min(history.len());
+    if n == 0 || n > cached {
+        return None;
+    }
+    if common_prefix_len(&history[..cached], rendered) < n {
+        return None;
+    }
+    Some(n)
 }
 
 /// Length of the longest common prefix of two token sequences.
@@ -916,14 +940,36 @@ impl<'engine> Session<'engine> {
     }
 
     /// Keep only the first `keep_messages` non-system messages (the
-    /// system message, if any, is always kept) and rebuild KV from the
-    /// kept prefix by feed-only replay. `keep_messages` is clamped to
-    /// the current non-system length ([`truncate_keep_len`]).
+    /// system message, if any, is always kept).
+    ///
+    /// Fast path (E4): when the kept history's closed render is already a
+    /// prefix of the cached tokens, the KV tail is dropped with
+    /// `llama_memory_seq_rm` instead of replaying. Otherwise (or if the
+    /// partial removal fails) KV is rebuilt by feed-only replay.
+    /// `keep_messages` is clamped to the current non-system length
+    /// ([`truncate_keep_len`]).
     pub fn truncate(&mut self, keep_messages: usize) -> Result<()> {
         let prefix = system_prefix_len(&self.messages);
         let non_system = self.messages.len() - prefix;
         let keep = truncate_keep_len(non_system, keep_messages);
         self.messages.truncate(prefix + keep);
+        if self.kv_len > 0 {
+            if let Ok(tokens) = self.render_history_tokens() {
+                if let Some(n) =
+                    truncate_fast_len(self.kv_len, &self.token_history, &tokens)
+                {
+                    if n == self.kv_len.min(self.token_history.len()) {
+                        return Ok(()); // nothing to drop
+                    }
+                    // `None` end bound removes everything from n on.
+                    if self.ctx.kv_cache_seq_rm(0, Some(n as u32), None).is_ok() {
+                        self.kv_len = n;
+                        self.token_history.truncate(n);
+                        return Ok(());
+                    }
+                }
+            }
+        }
         self.rebuild_kv()
     }
 
@@ -1408,6 +1454,23 @@ mod tests {
         let shorter = toks(&[1, 2, 3]);
         assert_eq!(feed_plan(3, &history, &shorter), (0, true));
         assert_eq!(feed_plan(0, &history, &shorter), (0, false));
+    }
+
+    #[test]
+    fn truncate_fast_len_only_when_render_is_cached_prefix() {
+        let history = toks(&[1, 2, 3, 4, 5]);
+        // Kept render is a strict prefix: drop the tail.
+        assert_eq!(truncate_fast_len(5, &history, &toks(&[1, 2, 3])), Some(3));
+        // Equal length: fast path with nothing to drop (caller no-ops).
+        assert_eq!(truncate_fast_len(5, &history, &toks(&[1, 2, 3, 4, 5])), Some(5));
+        // Render longer than cache or diverging: rebuild.
+        assert_eq!(truncate_fast_len(3, &history, &toks(&[1, 2, 3, 4])), None);
+        assert_eq!(truncate_fast_len(5, &history, &toks(&[1, 2, 9])), None);
+        // Empty render or empty cache: rebuild/no-op handled by caller.
+        assert_eq!(truncate_fast_len(5, &history, &[]), None);
+        assert_eq!(truncate_fast_len(0, &history, &toks(&[1])), None);
+        // kv_len is clamped to the history length.
+        assert_eq!(truncate_fast_len(9, &toks(&[1, 2]), &toks(&[1])), Some(1));
     }
 
     #[test]
