@@ -1638,7 +1638,7 @@ async function characterHelper(mode) {
         sampler: Object.assign(readSampler(), { max_tokens: 320 }),
       }),
     });
-    if (res.status === 404) {
+    if (res.status === 404 || res.status === 405) {
       note.textContent = "AI drafting needs an updated server";
       return;
     }
