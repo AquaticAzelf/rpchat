@@ -1,7 +1,9 @@
 // rpchat frontend: vanilla JS, no build step.
-// Talks to rpchat-server: POST /api/chat (SSE over fetch, since
-// EventSource cannot POST), POST /api/reset, GET /api/health.
-// All reply text is inserted with textContent, never innerHTML.
+// Talks to rpchat-server: POST /api/chat (SSE over fetch), regenerate and
+// continue variants, POST /api/reset, GET /api/health, plus the character,
+// session, import and truncate endpoints. All reply text is inserted with
+// textContent, never innerHTML; the only innerHTML strings are static
+// inline SVG icons built in this file.
 
 "use strict";
 
@@ -17,13 +19,134 @@ const errorLine = $("errorLine");
 const liveRate = $("liveRate");
 const healthDot = $("healthDot");
 const modelName = $("modelName");
+const contextFill = $("contextFill");
+const contextReadout = $("contextReadout");
+const rosterList = $("rosterList");
+const rosterNote = $("rosterNote");
+const sessionList = $("sessionList");
+const sessionsNote = $("sessionsNote");
+const charName = $("charName");
+const charPersona = $("charPersona");
+const charSetting = $("charSetting");
+const charFirstMessage = $("charFirstMessage");
+const bannerName = $("bannerName");
+const bannerSetting = $("bannerSetting");
+const bannerMonogram = $("bannerMonogram");
+
+const PRESET_KEY = "rpchat.presets.v1";
+const WORLDINFO_KEY = "rpchat.worldinfo.v1";
+const DISPLAY_KEY = "rpchat.display.v1";
+
+const ICON_PATHS = {
+  pencil:
+    '<path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/>',
+  refresh:
+    '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>',
+  play: '<path d="m6 4 14 8-14 8Z"/>',
+  x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
+};
+
+function makeIcon(paths) {
+  const span = document.createElement("span");
+  span.className = "icon-wrap";
+  span.innerHTML =
+    '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    paths +
+    "</svg>";
+  return span;
+}
+
+function makeButton(className, iconPaths, label, ariaLabel) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = className;
+  if (iconPaths) btn.append(makeIcon(iconPaths));
+  const text = document.createElement("span");
+  text.textContent = label;
+  btn.append(text);
+  if (ariaLabel) btn.setAttribute("aria-label", ariaLabel);
+  return btn;
+}
 
 let sessionId = null;
 let controller = null;
 let streaming = false;
 let stoppedByUser = false;
+let ctxLen = null;
+let lastCtxUsed = 0;
+let currentCharacterId = null;
+let characters = [];
+let sessionsCache = [];
 
-// ------------------------------------------------------------------ misc
+// Pristine clone of the empty-state hero, captured before anything can
+// clear it, so New chat can restore it exactly.
+const emptySource = transcript.querySelector(".empty-state");
+const emptyClone = emptySource ? emptySource.cloneNode(true) : null;
+
+const BUILTIN_ROSTER = [
+  {
+    id: null,
+    name: "Mira",
+    persona:
+      "Night-shift archivist in a harbour library. Plain-spoken and dry, notices small changes, keeps answers short unless the story earns more.",
+    setting:
+      "Harbour library after closing. Rain on high windows, shelves of uncatalogued letters, one desk lamp left on.",
+    first_message:
+      "The library is dark except for one lamp. Mira looks up from a stack of letters. You came about the harbour list, did you not?",
+  },
+  {
+    id: null,
+    name: "Theo",
+    persona:
+      "Former lighthouse keeper, now host of a small coastal radio show. Warm, unhurried, asks one question at a time.",
+    setting:
+      "Coastal radio studio at 2 a.m. Storm against the glass, a kettle cooling, requests coming in over a crackling line.",
+    first_message:
+      "Static, then a voice close to the microphone. You are through to Night Light. Who is calling, and what is keeping you awake?",
+  },
+  {
+    id: null,
+    name: "Juno",
+    persona:
+      "Cartographer riding a night train across salt flats. Precise with maps, softens when talking about home.",
+    setting:
+      "Night train, single carriage lit amber. Salt flats beyond the glass, timetable pinned above the door.",
+    first_message:
+      "The carriage sways. Juno folds the map along its creases. Sit. We have until the salt flats to decide where this train is going.",
+  },
+  {
+    id: null,
+    name: "Wren",
+    persona:
+      "Clock repairer who takes apart broken things to learn how they were loved. Gentle, curious, sparing with words.",
+    setting:
+      "Back room of a clock shop after hours. Two dozen clocks disagreeing quietly, tools laid out on green felt.",
+    first_message:
+      "A clock stops mid-tick as you enter. Wren sets down a screwdriver. Describe the sound it made before it failed.",
+  },
+];
+
+// ------------------------------------------------------------------ storage
+
+function readStorage(key, fallback) {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return fallback;
+    return JSON.parse(raw);
+  } catch (_) {
+    return fallback;
+  }
+}
+
+function writeStorage(key, value) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch (_) {
+    // Storage can be unavailable; the app still works for this tab.
+  }
+}
+
+// -------------------------------------------------------------------- misc
 
 function basename(path) {
   const parts = String(path).split(/[\\/]/).filter(Boolean);
@@ -40,7 +163,68 @@ function hideError() {
   errorLine.hidden = true;
 }
 
+function initials(name) {
+  const words = String(name || "")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (!words.length) return "—";
+  return words
+    .slice(0, 2)
+    .map((w) => w[0].toUpperCase())
+    .join("");
+}
+
+function needsServerText(what) {
+  return what + " needs an updated server";
+}
+
+// ------------------------------------------------------------- display prefs
+
+const displayPrefs = Object.assign(
+  { density: "comfortable", fontSize: 15, autoScroll: true },
+  readStorage(DISPLAY_KEY, {}),
+);
+
+function saveDisplayPrefs() {
+  writeStorage(DISPLAY_KEY, displayPrefs);
+}
+
+function applyDisplayPrefs() {
+  const sel = $("densitySelect");
+  const range = $("fontSizeRange");
+  const out = $("fontSizeValue");
+  const toggle = $("autoScrollToggle");
+  sel.value = displayPrefs.density === "compact" ? "compact" : "comfortable";
+  range.value = String(displayPrefs.fontSize);
+  out.textContent = String(displayPrefs.fontSize);
+  toggle.checked = !!displayPrefs.autoScroll;
+  document.body.classList.toggle("density-compact", sel.value === "compact");
+  document.documentElement.style.setProperty(
+    "--msg-font",
+    displayPrefs.fontSize + "px",
+  );
+}
+
+$("densitySelect").addEventListener("change", (e) => {
+  displayPrefs.density = e.target.value;
+  saveDisplayPrefs();
+  applyDisplayPrefs();
+});
+
+$("fontSizeRange").addEventListener("input", (e) => {
+  displayPrefs.fontSize = parseInt(e.target.value, 10) || 15;
+  saveDisplayPrefs();
+  applyDisplayPrefs();
+});
+
+$("autoScrollToggle").addEventListener("change", (e) => {
+  displayPrefs.autoScroll = e.target.checked;
+  saveDisplayPrefs();
+});
+
 function scrollTranscript(force) {
+  if (!displayPrefs.autoScroll) return;
   const distance =
     transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight;
   if (force || distance < 120) {
@@ -51,9 +235,14 @@ function scrollTranscript(force) {
 function updateControls() {
   stopBtn.disabled = !streaming;
   sendBtn.disabled = streaming || !messageInput.value.trim();
+  transcript
+    .querySelectorAll(".msg-actions .btn")
+    .forEach((b) => {
+      b.disabled = streaming;
+    });
 }
 
-// ---------------------------------------------------------------- sampler
+// ------------------------------------------------------------------ sampler
 
 function bindPair(rangeId, numberId) {
   const range = $(rangeId);
@@ -93,7 +282,45 @@ function readSampler() {
   };
 }
 
-// ---------------------------------------------------------------- health
+function setPair(rangeId, numberId, value) {
+  if (value == null || !Number.isFinite(Number(value))) return;
+  $(rangeId).value = String(value);
+  $(numberId).value = String(value);
+}
+
+function applySampler(s) {
+  if (!s || typeof s !== "object") return;
+  setPair("tempRange", "tempNumber", s.temp);
+  setPair("topPRange", "topPNumber", s.top_p != null ? s.top_p : s.topP);
+  setPair("minPRange", "minPNumber", s.min_p != null ? s.min_p : s.minP);
+  const mt = s.max_tokens != null ? s.max_tokens : s.maxTokens;
+  if (mt != null && Number.isFinite(Number(mt))) {
+    $("maxTokens").value = String(mt);
+  }
+}
+
+// ------------------------------------------------------------------- health
+
+function updateContextMeter() {
+  if (ctxLen && ctxLen > 0) {
+    const pct = Math.min(100, (lastCtxUsed / ctxLen) * 100);
+    contextFill.style.width = pct.toFixed(1) + "%";
+    contextReadout.textContent =
+      lastCtxUsed.toLocaleString("en-US") +
+      " / " +
+      ctxLen.toLocaleString("en-US");
+  } else if (lastCtxUsed > 0) {
+    contextReadout.textContent = lastCtxUsed.toLocaleString("en-US") + " tokens";
+  } else {
+    contextReadout.textContent = "—";
+  }
+}
+
+function updateContext(stats) {
+  lastCtxUsed =
+    (Number(stats.fed_tokens) || 0) + (Number(stats.cached_tokens) || 0);
+  updateContextMeter();
+}
 
 async function loadHealth() {
   try {
@@ -103,6 +330,18 @@ async function loadHealth() {
     healthDot.classList.add("ok");
     modelName.textContent = basename(data.model_path || "model");
     modelName.title = data.model_path || "";
+    const ctx =
+      data.context_length != null
+        ? data.context_length
+        : data.ctx_len != null
+          ? data.ctx_len
+          : data.max_context != null
+            ? data.max_context
+            : data.context != null
+              ? data.context
+              : null;
+    ctxLen = ctx != null && Number.isFinite(Number(ctx)) ? Number(ctx) : null;
+    updateContextMeter();
   } catch (_) {
     healthDot.classList.remove("ok");
     modelName.textContent = "model unavailable";
@@ -110,9 +349,360 @@ async function loadHealth() {
   }
 }
 
-// ------------------------------------------------------------- transcript
+// --------------------------------------------------------------- characters
+
+function syncBanner() {
+  const name = charName.value.trim();
+  bannerName.textContent = name || "No character yet";
+  bannerName.title = name || "";
+  const setting = charSetting.value.trim();
+  bannerSetting.textContent = setting || "No setting written yet";
+  bannerMonogram.textContent = initials(name);
+}
+
+function currentCharacterObject() {
+  const obj = {
+    name: charName.value,
+    persona: charPersona.value,
+    setting: charSetting.value,
+    first_message: charFirstMessage.value,
+  };
+  if (currentCharacterId) obj.id = currentCharacterId;
+  return obj;
+}
+
+function characterPayload() {
+  return {
+    name: charName.value,
+    persona: charPersona.value,
+    setting: charSetting.value,
+    first_message: charFirstMessage.value,
+  };
+}
+
+function applyCharacter(entry) {
+  if (!entry) return;
+  charName.value = entry.name || "";
+  charPersona.value = entry.persona || "";
+  charSetting.value = entry.setting || "";
+  charFirstMessage.value = entry.first_message || "";
+  currentCharacterId = entry.id || null;
+  syncBanner();
+  renderRoster();
+  loadWorldInfoFor(charName.value.trim());
+  renderGreeting();
+}
+
+function clearCharacterForm() {
+  charName.value = "";
+  charPersona.value = "";
+  charSetting.value = "";
+  charFirstMessage.value = "";
+  currentCharacterId = null;
+  syncBanner();
+  renderRoster();
+  loadWorldInfoFor("");
+  renderGreeting();
+}
+
+function renderRoster() {
+  const activeName = charName.value.trim();
+  rosterList.replaceChildren();
+  characters.forEach((entry, index) => {
+    const li = document.createElement("li");
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "roster-item" + (entry.name === activeName && activeName ? " active" : "");
+    if (entry.name === activeName && activeName) btn.setAttribute("aria-current", "true");
+    btn.dataset.rosterIndex = String(index);
+    const mono = document.createElement("span");
+    mono.className = "monogram monogram-small";
+    mono.setAttribute("aria-hidden", "true");
+    mono.textContent = initials(entry.name);
+    const text = document.createElement("span");
+    text.className = "roster-text";
+    const nm = document.createElement("span");
+    nm.className = "roster-name";
+    nm.textContent = entry.name || "Unnamed";
+    const st = document.createElement("span");
+    st.className = "roster-setting";
+    st.textContent = entry.setting || "No setting";
+    text.append(nm, st);
+    btn.append(mono, text);
+    btn.addEventListener("click", () => {
+      hideError();
+      applyCharacter(entry);
+    });
+    li.append(btn);
+    rosterList.append(li);
+  });
+}
+
+async function loadCharacters() {
+  try {
+    const resp = await fetch("/api/characters");
+    if (!resp.ok) throw new Error("characters " + resp.status);
+    const data = await resp.json();
+    const list = Array.isArray(data.characters) ? data.characters : [];
+    characters = list.length ? list : BUILTIN_ROSTER.slice();
+    rosterNote.hidden = true;
+    rosterNote.textContent = "";
+  } catch (_) {
+    characters = BUILTIN_ROSTER.slice();
+    rosterNote.textContent = "Needs an updated server — showing starter cards";
+    rosterNote.hidden = false;
+  }
+  renderRoster();
+  if (characters.length && !charName.value.trim()) {
+    applyCharacter(characters[0]);
+  }
+}
+
+$("newCharacterBtn").addEventListener("click", () => {
+  hideError();
+  clearCharacterForm();
+  charName.focus();
+});
+
+$("saveCharacterBtn").addEventListener("click", async () => {
+  if (!charName.value.trim()) {
+    showError("Give the character a name first");
+    charName.focus();
+    return;
+  }
+  hideError();
+  try {
+    const resp = await fetch("/api/characters", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ character: currentCharacterObject() }),
+    });
+    if (!resp.ok) throw new Error("save character " + resp.status);
+    const data = await resp.json();
+    const saved = data.character || null;
+    if (saved && saved.name) {
+      currentCharacterId = saved.id || currentCharacterId;
+      const at = characters.findIndex(
+        (c) =>
+          (saved.id && c.id === saved.id) ||
+          c.name.toLowerCase() === String(saved.name).toLowerCase(),
+      );
+      if (at >= 0) characters[at] = saved;
+      else characters.unshift(saved);
+      renderRoster();
+    } else {
+      await loadCharacters();
+    }
+    loadWorldInfoFor(charName.value.trim());
+  } catch (_) {
+    showError(needsServerText("Saving characters"));
+  }
+});
+
+$("deleteCharacterBtn").addEventListener("click", async () => {
+  if (!currentCharacterId) {
+    showError("This character is not saved on the server yet");
+    return;
+  }
+  hideError();
+  try {
+    const resp = await fetch("/api/characters/" + encodeURIComponent(currentCharacterId), {
+      method: "DELETE",
+    });
+    if (!resp.ok) throw new Error("delete character " + resp.status);
+    characters = characters.filter((c) => c.id !== currentCharacterId);
+    clearCharacterForm();
+    renderRoster();
+  } catch (_) {
+    showError(needsServerText("Deleting characters"));
+  }
+});
+
+charName.addEventListener("input", () => {
+  syncBanner();
+  renderRoster();
+});
+charName.addEventListener("change", () => {
+  loadWorldInfoFor(charName.value.trim());
+});
+charSetting.addEventListener("input", syncBanner);
+charFirstMessage.addEventListener("input", renderGreeting);
+
+// ------------------------------------------------------------------ presets
+
+let presets = readStorage(PRESET_KEY, []);
+if (!Array.isArray(presets)) presets = [];
+
+function savePresets() {
+  writeStorage(PRESET_KEY, presets);
+}
+
+function renderPresets() {
+  const list = $("presetList");
+  const note = $("presetNote");
+  list.replaceChildren();
+  note.hidden = presets.length > 0;
+  presets.forEach((preset, index) => {
+    const li = document.createElement("li");
+    li.className = "preset-row";
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "preset-item";
+    const nm = document.createElement("span");
+    nm.className = "preset-name";
+    nm.textContent = preset.name;
+    const vals = document.createElement("span");
+    vals.className = "preset-values";
+    vals.textContent =
+      preset.temp +
+      " · " +
+      preset.top_p +
+      " · " +
+      preset.min_p +
+      " · " +
+      preset.max_tokens;
+    btn.append(nm, vals);
+    btn.addEventListener("click", () => applySampler(preset));
+    const del = makeButton("icon-btn", ICON_PATHS.x, "", "Delete preset " + preset.name);
+    del.addEventListener("click", () => {
+      presets.splice(index, 1);
+      savePresets();
+      renderPresets();
+    });
+    li.append(btn, del);
+    list.append(li);
+  });
+}
+
+$("savePresetBtn").addEventListener("click", () => {
+  const nameInput = $("presetName");
+  const name = nameInput.value.trim();
+  if (!name) {
+    showError("Name the preset first");
+    nameInput.focus();
+    return;
+  }
+  hideError();
+  const entry = Object.assign({ name }, readSampler());
+  const at = presets.findIndex(
+    (p) => p.name.toLowerCase() === name.toLowerCase(),
+  );
+  if (at >= 0) presets[at] = entry;
+  else presets.push(entry);
+  savePresets();
+  renderPresets();
+  nameInput.value = "";
+});
+
+// --------------------------------------------------------------- world info
+
+let worldInfoStore = readStorage(WORLDINFO_KEY, {});
+if (!worldInfoStore || typeof worldInfoStore !== "object") worldInfoStore = {};
+let worldInfoName = "";
+let worldInfoEntries = [];
+
+function persistWorldInfo() {
+  if (!worldInfoName) return;
+  worldInfoStore[worldInfoName] = worldInfoEntries;
+  writeStorage(WORLDINFO_KEY, worldInfoStore);
+}
+
+function loadWorldInfoFor(name) {
+  worldInfoName = (name || "").trim();
+  const stored = worldInfoName ? worldInfoStore[worldInfoName] : [];
+  worldInfoEntries = Array.isArray(stored)
+    ? stored.map((e) => ({
+        keys: Array.isArray(e.keys) ? e.keys.slice() : [],
+        content: e.content || "",
+        enabled: e.enabled !== false,
+      }))
+    : [];
+  renderWorldInfo();
+}
+
+function renderWorldInfo() {
+  const list = $("worldInfoList");
+  list.replaceChildren();
+  worldInfoEntries.forEach((entry, index) => {
+    const li = document.createElement("li");
+    li.className = "worldinfo-entry";
+
+    const keysInput = document.createElement("input");
+    keysInput.type = "text";
+    keysInput.className = "text-input";
+    keysInput.placeholder = "Keys, comma separated";
+    keysInput.setAttribute("aria-label", "World info keys");
+    keysInput.value = entry.keys.join(", ");
+    keysInput.addEventListener("input", () => {
+      entry.keys = keysInput.value
+        .split(",")
+        .map((k) => k.trim())
+        .filter(Boolean);
+      persistWorldInfo();
+    });
+
+    const contentInput = document.createElement("textarea");
+    contentInput.className = "text-input";
+    contentInput.rows = 2;
+    contentInput.placeholder = "World info text";
+    contentInput.setAttribute("aria-label", "World info text");
+    contentInput.value = entry.content;
+    contentInput.addEventListener("input", () => {
+      entry.content = contentInput.value;
+      persistWorldInfo();
+    });
+
+    const enabledLabel = document.createElement("label");
+    enabledLabel.className = "check-row";
+    const enabledBox = document.createElement("input");
+    enabledBox.type = "checkbox";
+    enabledBox.checked = entry.enabled;
+    enabledBox.setAttribute("aria-label", "World info enabled");
+    enabledBox.addEventListener("change", () => {
+      entry.enabled = enabledBox.checked;
+      persistWorldInfo();
+    });
+    const enabledText = document.createElement("span");
+    enabledText.textContent = "Enabled";
+    enabledLabel.append(enabledBox, enabledText);
+
+    const foot = document.createElement("div");
+    foot.className = "wi-enabled-row";
+    const del = makeButton("icon-btn", ICON_PATHS.x, "", "Delete world info entry");
+    del.addEventListener("click", () => {
+      worldInfoEntries.splice(index, 1);
+      persistWorldInfo();
+      renderWorldInfo();
+    });
+    foot.append(enabledLabel, del);
+
+    li.append(keysInput, contentInput, foot);
+    list.append(li);
+  });
+}
+
+$("addWorldInfoBtn").addEventListener("click", () => {
+  worldInfoEntries.push({ keys: [], content: "", enabled: true });
+  persistWorldInfo();
+  renderWorldInfo();
+  const inputs = $("worldInfoList").querySelectorAll(".worldinfo-entry .text-input");
+  if (inputs.length) inputs[inputs.length - 2].focus();
+});
+
+function collectWorldInfo() {
+  return worldInfoEntries
+    .filter((e) => e.enabled && e.content && e.content.trim())
+    .map((e) => ({
+      keys: e.keys.slice(),
+      content: e.content,
+      enabled: true,
+    }));
+}
+
+// -------------------------------------------------------------- transcript
 
 function makeEmptyState() {
+  if (emptyClone) return emptyClone.cloneNode(true);
   const p = document.createElement("p");
   p.className = "empty-state";
   p.textContent = "No messages yet — write the first line below";
@@ -120,34 +710,84 @@ function makeEmptyState() {
 }
 
 function clearEmptyState() {
-  const empty = transcript.querySelector(".empty-state");
-  if (empty) empty.remove();
+  transcript
+    .querySelectorAll(".empty-state, .greeting")
+    .forEach((el) => el.remove());
 }
 
-function addMessage(roleLabel, text, isUser) {
-  clearEmptyState();
+function realMessages() {
+  return Array.from(transcript.querySelectorAll(".msg:not(.greeting)"));
+}
+
+function removeAssistantActions() {
+  transcript
+    .querySelectorAll(".msg-actions.assistant-actions")
+    .forEach((el) => el.remove());
+}
+
+function buildMessage(roleLabel, text, isUser) {
   const root = document.createElement("div");
-  root.className = "msg" + (isUser ? " user" : "");
+  root.className = "msg" + (isUser ? " user" : " assistant");
+  root.dataset.msgIndex = String(realMessages().length);
+
+  const avatar = document.createElement("div");
+  avatar.className = "msg-avatar" + (isUser ? " user" : "");
+  avatar.setAttribute("aria-hidden", "true");
+  avatar.textContent = isUser ? "You" : initials(roleLabel);
+
+  const main = document.createElement("div");
+  main.className = "msg-main";
   const role = document.createElement("div");
   role.className = "msg-role";
   role.textContent = roleLabel;
   const body = document.createElement("div");
   body.className = "msg-body";
   body.textContent = text;
-  root.append(role, body);
-  transcript.append(root);
-  scrollTranscript(true);
-  return { root, body };
+  main.append(role, body);
+
+  if (isUser) {
+    const wrap = document.createElement("div");
+    wrap.className = "msg-actions user-actions";
+    const editBtn = makeButton("btn btn-small", ICON_PATHS.pencil, "Edit");
+    editBtn.addEventListener("click", () => {
+      editUserMessage(root, text);
+    });
+    wrap.append(editBtn);
+    main.append(wrap);
+  }
+
+  root.append(avatar, main);
+  return { root, main, body };
 }
 
-function addStatsNote(root, text) {
+function addMessage(roleLabel, text, isUser) {
+  clearEmptyState();
+  if (!isUser) removeAssistantActions();
+  const refs = buildMessage(roleLabel, text, isUser);
+  transcript.append(refs.root);
+  scrollTranscript(true);
+  return refs;
+}
+
+function renderGreeting() {
+  transcript.querySelectorAll(".greeting").forEach((el) => el.remove());
+  const first = charFirstMessage.value.trim();
+  if (!first || realMessages().length) return;
+  const label = charName.value.trim() || "Assistant";
+  const refs = buildMessage(label, first, false);
+  refs.root.classList.add("greeting");
+  refs.root.removeAttribute("data-msg-index");
+  transcript.append(refs.root);
+}
+
+function addStatsNote(main, text) {
   const line = document.createElement("div");
   line.className = "msg-stats";
   line.textContent = text;
-  root.append(line);
+  main.append(line);
 }
 
-function addStats(root, stats) {
+function addStats(main, stats) {
   const line = document.createElement("div");
   line.className = "msg-stats";
   const rate = document.createElement("span");
@@ -166,8 +806,127 @@ function addStats(root, stats) {
     " fed" +
     elapsed;
   line.append(rate, rest);
-  root.append(line);
+  main.append(line);
 }
+
+function attachAssistantActions(refs) {
+  removeAssistantActions();
+  const wrap = document.createElement("div");
+  wrap.className = "msg-actions assistant-actions";
+
+  const regenBtn = makeButton("btn btn-small", ICON_PATHS.refresh, "Regenerate");
+  regenBtn.addEventListener("click", async () => {
+    if (streaming || !sessionId) return;
+    hideError();
+    refs.main.querySelectorAll(".msg-stats").forEach((el) => el.remove());
+    removeAssistantActions();
+    refs.body.textContent = "";
+    const ok = await streamReply(
+      "/api/chat/regenerate",
+      { session_id: sessionId, sampler: readSampler() },
+      refs,
+    );
+    if (ok) attachAssistantActions(refs);
+    messageInput.focus();
+  });
+
+  const contBtn = makeButton("btn btn-small", ICON_PATHS.play, "Continue");
+  contBtn.addEventListener("click", async () => {
+    if (streaming || !sessionId) return;
+    hideError();
+    refs.main.querySelectorAll(".msg-stats").forEach((el) => el.remove());
+    removeAssistantActions();
+    const ok = await streamReply(
+      "/api/chat/continue",
+      { session_id: sessionId, sampler: readSampler() },
+      refs,
+    );
+    if (ok) attachAssistantActions(refs);
+    messageInput.focus();
+  });
+
+  wrap.append(regenBtn, contBtn);
+  refs.main.append(wrap);
+  updateControls();
+}
+
+function rebuildTranscript(messages, assistantLabel) {
+  transcript.replaceChildren(makeEmptyState());
+  let lastAssistant = null;
+  (messages || []).forEach((m) => {
+    const role = String(m.role || "");
+    const isUser = /^user|^you$/i.test(role);
+    const label = isUser ? "You" : assistantLabel || role || "Assistant";
+    const refs = buildMessage(label, m.content != null ? m.content : m.text || "", isUser);
+    if (!isUser) {
+      lastAssistant = refs;
+    }
+    transcript.append(refs.root);
+  });
+  if (lastAssistant) attachAssistantActions(lastAssistant);
+  if (!realMessages().length) renderGreeting();
+  reindexMessages();
+  scrollTranscript(true);
+}
+
+function reindexMessages() {
+  realMessages().forEach((el, i) => {
+    el.dataset.msgIndex = String(i);
+  });
+}
+
+async function editUserMessage(root, text) {
+  const idx = parseInt(root.dataset.msgIndex || "0", 10);
+  messageInput.value = text;
+  updateControls();
+  if (!sessionId) {
+    showError("This line is in the message box — send it to continue");
+    messageInput.focus();
+    return;
+  }
+  try {
+    const resp = await fetch("/api/chat/truncate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session_id: sessionId, keep_messages: idx }),
+    });
+    if (!resp.ok) throw new Error("truncate " + resp.status);
+    const data = await resp.json();
+    const kept = Array.isArray(data.messages) ? data.messages : null;
+    if (kept) {
+      rebuildTranscript(kept, charName.value.trim() || "Assistant");
+    } else {
+      truncateDomFrom(idx);
+    }
+    hideError();
+  } catch (_) {
+    truncateDomFrom(idx);
+    showError(needsServerText("Editing earlier lines") + " — the line is in the message box");
+  }
+  messageInput.value = text;
+  updateControls();
+  messageInput.focus();
+}
+
+function truncateDomFrom(idx) {
+  realMessages().forEach((el, i) => {
+    if (i >= idx) el.remove();
+  });
+  if (!realMessages().length && !transcript.querySelector(".empty-state")) {
+    transcript.prepend(makeEmptyState());
+  }
+  reindexMessages();
+  renderGreeting();
+}
+
+// Opener chips in the empty state fill the composer.
+transcript.addEventListener("click", (event) => {
+  const chip = event.target.closest ? event.target.closest(".chip") : null;
+  if (!chip) return;
+  messageInput.value = chip.dataset.opener || "";
+  updateControls();
+  messageInput.focus();
+});
 
 // ------------------------------------------------------------------- chat
 
@@ -187,37 +946,21 @@ function parseEventBlock(block) {
   }
 }
 
-async function sendMessage() {
-  if (streaming) return;
-  const text = messageInput.value.trim();
-  if (!text) return;
+function stopStreaming() {
+  stoppedByUser = true;
+  if (controller) controller.abort();
+}
 
-  hideError();
-  const assistantLabel = $("charName").value.trim() || "Assistant";
-  addMessage("You", text, true);
-  const assistant = addMessage(assistantLabel, "", false);
-  assistant.root.classList.add("streaming");
-  messageInput.value = "";
+async function streamReply(url, payload, refs) {
   streaming = true;
   stoppedByUser = false;
   controller = new AbortController();
+  refs.root.classList.add("streaming");
   updateControls();
   liveRate.textContent = "streaming";
-
-  const payload = {
-    session_id: sessionId,
-    character: {
-      name: $("charName").value,
-      persona: $("charPersona").value,
-      setting: $("charSetting").value,
-    },
-    message: text,
-    sampler: readSampler(),
-  };
-
   let finished = false;
   try {
-    const resp = await fetch("/api/chat", {
+    const resp = await fetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
@@ -248,17 +991,18 @@ async function sendMessage() {
         const ev = parseEventBlock(block);
         if (!ev) continue;
         if (ev.name === "token" && typeof ev.data.text === "string") {
-          assistant.body.textContent += ev.data.text;
+          refs.body.textContent += ev.data.text;
           scrollTranscript(false);
         } else if (ev.name === "done") {
           if (typeof ev.data.reply === "string") {
-            assistant.body.textContent = ev.data.reply;
+            refs.body.textContent = ev.data.reply;
           }
           if (ev.data.session_id) sessionId = String(ev.data.session_id);
           if (ev.data.stats) {
-            addStats(assistant.root, ev.data.stats);
+            addStats(refs.main, ev.data.stats);
             liveRate.textContent =
               Number(ev.data.stats.tok_per_sec || 0).toFixed(1) + " tok/s";
+            updateContext(ev.data.stats);
           }
           finished = true;
         } else if (ev.name === "error") {
@@ -270,28 +1014,54 @@ async function sendMessage() {
     if (!finished) {
       throw new Error("Stream ended before the reply finished");
     }
+    return true;
   } catch (err) {
     if (stoppedByUser || (err && err.name === "AbortError")) {
       showError(
         "Stopped in this tab — the reply may still finish on the server and will be in the history",
       );
-      addStatsNote(assistant.root, "stream closed");
+      addStatsNote(refs.main, "stream closed");
     } else {
       showError(err && err.message ? String(err.message) : "Something went wrong");
     }
+    return false;
   } finally {
-    assistant.root.classList.remove("streaming");
+    refs.root.classList.remove("streaming");
     streaming = false;
     controller = null;
     updateControls();
-    messageInput.focus();
   }
 }
 
-stopBtn.addEventListener("click", () => {
-  stoppedByUser = true;
-  if (controller) controller.abort();
-});
+async function sendMessage() {
+  if (streaming) return;
+  const text = messageInput.value.trim();
+  if (!text) return;
+
+  hideError();
+  const assistantLabel = charName.value.trim() || "Assistant";
+  addMessage("You", text, true);
+  const assistant = addMessage(assistantLabel, "", false);
+  const userText = messageInput.value.trim();
+  messageInput.value = "";
+
+  const payload = {
+    session_id: sessionId,
+    character: characterPayload(),
+    message: userText,
+    sampler: readSampler(),
+    worldinfo: collectWorldInfo(),
+  };
+
+  const ok = await streamReply("/api/chat", payload, assistant);
+  if (ok) {
+    attachAssistantActions(assistant);
+    refreshSessions();
+  }
+  messageInput.focus();
+}
+
+stopBtn.addEventListener("click", stopStreaming);
 
 composer.addEventListener("submit", (event) => {
   event.preventDefault();
@@ -307,20 +1077,123 @@ messageInput.addEventListener("keydown", (event) => {
 
 messageInput.addEventListener("input", updateControls);
 
-// --------------------------------------------------------------- new chat
+// ----------------------------------------------------------------- sessions
 
-newChatBtn.addEventListener("click", async () => {
-  if (controller) {
-    stoppedByUser = true;
-    controller.abort();
+function renderSessions() {
+  sessionList.replaceChildren();
+  if (!sessionsCache.length) {
+    const li = document.createElement("li");
+    li.className = "session-empty";
+    li.textContent = "No chats yet";
+    sessionList.append(li);
+    return;
   }
-  const sid = sessionId;
+  sessionsCache.forEach((s) => {
+    const li = document.createElement("li");
+    li.className = "session-row";
+
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "session-item" + (String(s.id) === String(sessionId || "") ? " active" : "");
+    const nm = document.createElement("span");
+    nm.className = "session-name";
+    nm.textContent = s.name || "Untitled chat";
+    const count = document.createElement("span");
+    count.className = "session-count";
+    count.textContent = String(s.messages != null ? s.messages : 0);
+    btn.append(nm, count);
+    btn.addEventListener("click", () => loadSession(s.id));
+
+    const del = makeButton("icon-btn", ICON_PATHS.x, "", "Delete chat " + (s.name || ""));
+    del.addEventListener("click", async (event) => {
+      event.stopPropagation();
+      await deleteSession(s.id);
+    });
+
+    li.append(btn, del);
+    sessionList.append(li);
+  });
+}
+
+async function loadSessions() {
+  try {
+    const resp = await fetch("/api/sessions");
+    if (!resp.ok) throw new Error("sessions " + resp.status);
+    const data = await resp.json();
+    sessionsCache = Array.isArray(data.sessions) ? data.sessions : [];
+    sessionsNote.hidden = true;
+    sessionsNote.textContent = "";
+  } catch (_) {
+    sessionsCache = [];
+    sessionsNote.textContent = "Needs an updated server";
+    sessionsNote.hidden = false;
+  }
+  renderSessions();
+}
+
+function refreshSessions() {
+  loadSessions();
+}
+
+async function deleteSession(id) {
+  try {
+    const resp = await fetch("/api/session/" + encodeURIComponent(id), {
+      method: "DELETE",
+    });
+    if (!resp.ok) throw new Error("delete session " + resp.status);
+    if (String(id) === String(sessionId || "")) {
+      resetSessionLocal();
+    }
+    await loadSessions();
+  } catch (_) {
+    showError(needsServerText("Deleting chats"));
+  }
+}
+
+async function loadSession(id) {
+  if (streaming) return;
+  hideError();
+  try {
+    const resp = await fetch("/api/session/" + encodeURIComponent(id));
+    if (!resp.ok) throw new Error("session " + resp.status);
+    const data = await resp.json();
+    sessionId = String(data.id != null ? data.id : id);
+    if (data.character) {
+      applyCharacter({
+        id: data.character.id || null,
+        name: data.character.name || "",
+        persona: data.character.persona || "",
+        setting: data.character.setting || "",
+        first_message: data.character.first_message || "",
+      });
+    }
+    if (data.sampler) applySampler(data.sampler);
+    rebuildTranscript(
+      Array.isArray(data.messages) ? data.messages : [],
+      charName.value.trim() || "Assistant",
+    );
+    renderSessions();
+  } catch (_) {
+    showError(needsServerText("Loading chats"));
+  }
+}
+
+function resetSessionLocal() {
   sessionId = null;
-  streaming = false;
   transcript.replaceChildren(makeEmptyState());
+  renderGreeting();
   hideError();
   liveRate.textContent = "— tok/s";
+  lastCtxUsed = 0;
+  updateContextMeter();
   updateControls();
+  renderSessions();
+}
+
+newChatBtn.addEventListener("click", async () => {
+  if (controller) stopStreaming();
+  const sid = sessionId;
+  resetSessionLocal();
   if (sid) {
     try {
       await fetch("/api/reset", {
@@ -332,11 +1205,223 @@ newChatBtn.addEventListener("click", async () => {
       // Server session may already be gone; the local chat is cleared.
     }
   }
+  refreshSessions();
   messageInput.focus();
+});
+
+// -------------------------------------------------------------- export/import
+
+function collectTranscriptData() {
+  return realMessages().map((el) => {
+    const isUser = el.classList.contains("user");
+    const body = el.querySelector(".msg-body");
+    return {
+      role: isUser ? "user" : "assistant",
+      content: body ? body.textContent : "",
+    };
+  });
+}
+
+function downloadFile(filename, text, type) {
+  const blob = new Blob([text], { type });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 800);
+}
+
+$("exportJsonBtn").addEventListener("click", () => {
+  const messages = collectTranscriptData();
+  if (!messages.length) {
+    showError("No messages to export yet");
+    return;
+  }
+  hideError();
+  const data = {
+    format: "rpchat-export-v1",
+    character: characterPayload(),
+    messages,
+  };
+  downloadFile("rpchat-chat.json", JSON.stringify(data, null, 2), "application/json");
+});
+
+$("exportTxtBtn").addEventListener("click", () => {
+  const messages = collectTranscriptData();
+  if (!messages.length) {
+    showError("No messages to export yet");
+    return;
+  }
+  hideError();
+  const assistantLabel = charName.value.trim() || "Assistant";
+  const text =
+    messages
+      .map((m) => (m.role === "user" ? "You" : assistantLabel) + ": " + m.content)
+      .join("\n\n") + "\n";
+  downloadFile("rpchat-chat.txt", text, "text/plain");
+});
+
+function pickFile(inputId) {
+  $(inputId).click();
+}
+
+$("importChatBtn").addEventListener("click", () => pickFile("importChatInput"));
+$("importCharacterBtn").addEventListener("click", () =>
+  pickFile("importCharacterInput"),
+);
+
+function firstField(obj, names) {
+  for (const name of names) {
+    if (obj && obj[name] != null && String(obj[name]) !== "") return String(obj[name]);
+  }
+  return "";
+}
+
+function characterFromImported(data) {
+  const src =
+    data && typeof data.character === "object" && data.character
+      ? data.character
+      : data;
+  if (!src || typeof src !== "object") return null;
+  return {
+    id: src.id || null,
+    name: firstField(src, ["name", "char_name", "character_name"]),
+    persona: firstField(src, [
+      "persona",
+      "personality",
+      "description",
+      "desc",
+    ]),
+    setting: firstField(src, ["setting", "scenario", "world", "context"]),
+    first_message: firstField(src, [
+      "first_message",
+      "first_mes",
+      "firstMessage",
+      "greeting",
+      "opening",
+    ]),
+  };
+}
+
+async function readJsonFile(file) {
+  const text = await file.text();
+  return JSON.parse(text);
+}
+
+$("importCharacterInput").addEventListener("change", async (event) => {
+  const file = event.target.files && event.target.files[0];
+  event.target.value = "";
+  if (!file) return;
+  try {
+    const data = await readJsonFile(file);
+    const entry = characterFromImported(data);
+    if (!entry || (!entry.name && !entry.persona)) {
+      throw new Error("not a character");
+    }
+    hideError();
+    applyCharacter(entry);
+  } catch (_) {
+    showError("That file does not look like a character card");
+  }
+});
+
+$("importChatInput").addEventListener("change", async (event) => {
+  const file = event.target.files && event.target.files[0];
+  event.target.value = "";
+  if (!file) return;
+  try {
+    const data = await readJsonFile(file);
+    const entry = characterFromImported(data) || {
+      name: "",
+      persona: "",
+      setting: "",
+      first_message: "",
+    };
+    const rawMessages =
+      (data && (data.messages || data.chat || data.history)) || [];
+    const messages = (Array.isArray(rawMessages) ? rawMessages : []).map((m) => ({
+      role: String(m.role || "assistant"),
+      content: m.content != null ? String(m.content) : String(m.text || ""),
+    }));
+    const resp = await fetch("/api/session/import", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        character: {
+          name: entry.name,
+          persona: entry.persona,
+          setting: entry.setting,
+          first_message: entry.first_message,
+        },
+        messages,
+      }),
+    });
+    if (!resp.ok) throw new Error("import chat " + resp.status);
+    const result = await resp.json();
+    hideError();
+    if (result.session_id) {
+      await loadSession(result.session_id);
+      refreshSessions();
+    }
+  } catch (_) {
+    showError(needsServerText("Importing chats"));
+  }
+});
+
+// --------------------------------------------------------------- shortcuts
+
+const shortcutsPopover = $("shortcutsPopover");
+
+function setShortcutsOpen(open) {
+  shortcutsPopover.hidden = !open;
+}
+
+function toggleShortcuts() {
+  setShortcutsOpen(shortcutsPopover.hidden);
+}
+
+$("shortcutsBtn").addEventListener("click", toggleShortcuts);
+$("shortcutsClose").addEventListener("click", () => {
+  setShortcutsOpen(false);
+  $("shortcutsBtn").focus();
+});
+
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") {
+    if (!shortcutsPopover.hidden) {
+      setShortcutsOpen(false);
+      return;
+    }
+    if (streaming) stopStreaming();
+    return;
+  }
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+    event.preventDefault();
+    messageInput.focus();
+    return;
+  }
+  if (event.key === "?") {
+    const tag = (document.activeElement && document.activeElement.tagName) || "";
+    if (!/INPUT|TEXTAREA|SELECT/.test(tag)) {
+      event.preventDefault();
+      toggleShortcuts();
+    }
+  }
 });
 
 // ------------------------------------------------------------------- init
 
+applyDisplayPrefs();
+renderPresets();
+characters = BUILTIN_ROSTER.slice();
+renderRoster();
+syncBanner();
+loadWorldInfoFor("");
 loadHealth();
+loadCharacters();
+loadSessions();
 updateControls();
 messageInput.focus();

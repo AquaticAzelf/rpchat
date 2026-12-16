@@ -9,81 +9,140 @@
 <body>
 <div id="app" class="shell">
 
-  <header class="topbar">
-    <div class="brand">
-      <span class="wordmark">rpchat</span>
-      <span class="model-meta">
+  <aside class="rail rail-left" aria-label="Session and characters">
+    <div class="brand-block">
+      <div class="brand-row">
+        <svg class="app-mark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3h8l3 7H5Z"/><path d="M12 10v6"/><path d="M12 16v3"/><path d="M7 21h10"/><path d="M12 21v-2"/><circle cx="12" cy="13" r="1.6" fill="#e39a3b" stroke="none"/></svg>
+        <div class="brand-text">
+          <span class="wordmark">rpchat</span>
+          <span class="brand-sub">Local roleplay chat</span>
+        </div>
+      </div>
+      <div class="model-meta">
         <span id="healthDot" class="dot" aria-hidden="true"></span>
         <span id="modelName" class="model-name">model unavailable</span>
-      </span>
+      </div>
+      <div class="context-meter">
+        <div class="context-meter-head">
+          <span>Context</span>
+          <span id="contextReadout" class="context-readout">—</span>
+        </div>
+        <div class="meter" aria-hidden="true"><div id="contextFill" class="meter-fill"></div></div>
+      </div>
     </div>
-    <div class="topbar-actions">
+
+    <button id="newChatBtn" type="button" class="btn btn-primary btn-block">
+      <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+      <span>New chat</span>
+    </button>
+
+    <section class="rail-section" aria-labelledby="sessionsTitle">
+      <h2 id="sessionsTitle" class="rail-label">Chats</h2>
+      <ul id="sessionList" class="session-list"></ul>
+      <p id="sessionsNote" class="hint" hidden></p>
+    </section>
+
+    <section class="rail-section" aria-labelledby="rosterTitle">
+      <h2 id="rosterTitle" class="rail-label">Characters</h2>
+      <ul id="rosterList" class="roster-list"></ul>
+      <p id="rosterNote" class="hint" hidden></p>
+      <p class="hint">Pick a card, or write your own on the right and save it here</p>
+    </section>
+
+    <section class="rail-section" aria-labelledby="fileTitle">
+      <h2 id="fileTitle" class="rail-label">Chat file</h2>
+      <div class="file-actions">
+        <button id="exportJsonBtn" type="button" class="btn btn-secondary btn-small">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/></svg>
+          <span>Export JSON</span>
+        </button>
+        <button id="exportTxtBtn" type="button" class="btn btn-secondary btn-small">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/></svg>
+          <span>Export TXT</span>
+        </button>
+        <button id="importChatBtn" type="button" class="btn btn-secondary btn-small">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5"/><path d="M12 3v12"/></svg>
+          <span>Import chat</span>
+        </button>
+        <button id="importCharacterBtn" type="button" class="btn btn-secondary btn-small">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5"/><path d="M12 3v12"/></svg>
+          <span>Import character</span>
+        </button>
+      </div>
+      <input id="importChatInput" type="file" accept="application/json,.json" hidden>
+      <input id="importCharacterInput" type="file" accept="application/json,.json" hidden>
+    </section>
+
+    <div class="rail-foot">
+      <span class="rail-stat-label">Last reply</span>
       <span id="liveRate" class="live-rate" title="Last reply rate">— tok/s</span>
-      <button id="newChatBtn" type="button" class="btn btn-secondary">
-        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="M12 5v14"/></svg>
-        <span>New chat</span>
-      </button>
     </div>
-  </header>
+  </aside>
 
-  <div class="workbench">
-
-    <aside class="sidebar">
-      <details id="characterPanel" class="panel" open>
-        <summary class="panel-title">
-          <span>Character</span>
-          <svg class="icon chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
-        </summary>
-        <div class="panel-body">
-          <label class="field">
-            <span class="field-label">Name</span>
-            <input id="charName" class="text-input" type="text" placeholder="Mira" autocomplete="off">
-          </label>
-          <label class="field">
-            <span class="field-label">Persona</span>
-            <textarea id="charPersona" class="text-input" rows="4" placeholder="Who they are and how they speak"></textarea>
-          </label>
-          <label class="field">
-            <span class="field-label">Setting</span>
-            <textarea id="charSetting" class="text-input" rows="3" placeholder="Where this takes place"></textarea>
-          </label>
-          <p class="hint">Applies when a new chat starts</p>
+  <div class="center">
+    <header class="banner">
+      <svg class="banner-scene" viewBox="0 0 900 140" preserveAspectRatio="xMidYMid slice" aria-hidden="true" focusable="false">
+        <rect x="0" y="118" width="900" height="3" fill="rgba(239,233,222,0.14)"/>
+        <g stroke="rgba(239,233,222,0.28)" stroke-width="3" fill="rgba(239,233,222,0.05)">
+          <rect x="548" y="12" width="118" height="86"/>
+        </g>
+        <path d="M607 12v86M548 55h118" stroke="rgba(239,233,222,0.28)" stroke-width="3"/>
+        <circle cx="584" cy="36" r="11" fill="rgba(239,233,222,0.55)"/>
+        <circle cx="632" cy="76" r="3" fill="rgba(239,233,222,0.4)"/>
+        <circle cx="650" cy="30" r="2.5" fill="rgba(239,233,222,0.4)"/>
+        <rect x="692" y="44" width="150" height="5" fill="rgba(239,233,222,0.16)"/>
+        <rect x="692" y="82" width="150" height="5" fill="rgba(239,233,222,0.16)"/>
+        <rect x="700" y="18" width="10" height="26" fill="rgba(239,233,222,0.2)"/>
+        <rect x="714" y="24" width="8" height="20" fill="rgba(239,233,222,0.13)"/>
+        <rect x="726" y="14" width="12" height="30" fill="rgba(239,233,222,0.18)"/>
+        <rect x="762" y="58" width="9" height="24" fill="rgba(239,233,222,0.2)"/>
+        <rect x="775" y="64" width="13" height="18" fill="rgba(239,233,222,0.12)"/>
+        <rect x="700" y="94" width="34" height="24" fill="rgba(239,233,222,0.12)"/>
+        <rect x="738" y="100" width="26" height="18" fill="rgba(239,233,222,0.18)"/>
+        <path d="M806 118V76" stroke="rgba(239,233,222,0.45)" stroke-width="4" stroke-linecap="round"/>
+        <path d="M788 76h36l-8-22h-20Z" fill="rgba(239,233,222,0.22)"/>
+        <rect x="790" y="114" width="32" height="5" rx="2" fill="rgba(239,233,222,0.35)"/>
+        <circle cx="806" cy="80" r="4.5" fill="#e39a3b"/>
+        <path d="M60 118c10-14 22-20 34-20" stroke="rgba(239,233,222,0.12)" stroke-width="3" fill="none" stroke-linecap="round"/>
+        <circle cx="104" cy="92" r="3" fill="rgba(239,233,222,0.18)"/>
+      </svg>
+      <div class="banner-inner">
+        <div id="bannerMonogram" class="monogram monogram-large" aria-hidden="true">M</div>
+        <div class="banner-text">
+          <h1 id="bannerName" class="banner-name">Mira</h1>
+          <p id="bannerSetting" class="banner-setting">Harbour library after closing</p>
         </div>
-      </details>
-
-      <section class="panel" aria-labelledby="samplerTitle">
-        <h2 id="samplerTitle" class="panel-title static">
-          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="19" x2="3" y1="20" y2="20"/><line x1="14" x2="2" y1="2" y2="6"/><line x1="8" x2="10" y1="10" y2="14"/><line x1="16" x2="18" y1="18" y2="22"/></svg>
-          <span>Sampler</span>
-        </h2>
-        <div class="panel-body">
-          <div class="field sampler-row">
-            <label class="field-label" for="tempRange">Temperature</label>
-            <input id="tempRange" type="range" min="0" max="2" step="0.05" value="0.8">
-            <input id="tempNumber" class="number-input" type="number" min="0" max="2" step="0.05" value="0.8" aria-label="Temperature value">
-          </div>
-          <div class="field sampler-row">
-            <label class="field-label" for="topPRange">Top p</label>
-            <input id="topPRange" type="range" min="0" max="1" step="0.05" value="0.95">
-            <input id="topPNumber" class="number-input" type="number" min="0" max="1" step="0.05" value="0.95" aria-label="Top p value">
-          </div>
-          <div class="field sampler-row">
-            <label class="field-label" for="minPRange">Min p</label>
-            <input id="minPRange" type="range" min="0" max="1" step="0.05" value="0.05">
-            <input id="minPNumber" class="number-input" type="number" min="0" max="1" step="0.05" value="0.05" aria-label="Min p value">
-          </div>
-          <div class="field sampler-row">
-            <label class="field-label" for="maxTokens">Max tokens</label>
-            <span class="sampler-spacer" aria-hidden="true"></span>
-            <input id="maxTokens" class="number-input wide" type="number" min="1" max="4096" step="1" value="256">
-          </div>
-        </div>
-      </section>
-    </aside>
+      </div>
+    </header>
 
     <main class="main">
-      <div id="transcript" class="transcript" aria-live="off">
-        <p id="emptyState" class="empty-state">No messages yet — write the first line below</p>
+      <div id="transcript" class="transcript" role="log" aria-live="polite" aria-label="Transcript">
+        <div id="emptyState" class="empty-hero empty-state">
+          <svg class="empty-scene" viewBox="0 0 280 124" aria-hidden="true" focusable="false">
+            <circle cx="238" cy="26" r="12" fill="none" stroke="#655c49" stroke-width="2"/>
+            <path d="M52 104V58l18-14h28v60" fill="none" stroke="#655c49" stroke-width="2" stroke-linejoin="round"/>
+            <path d="M70 44l-16 18h32Z" fill="#ece1cb" stroke="#655c49" stroke-width="2" stroke-linejoin="round"/>
+            <path d="M70 72v32" stroke="#655c49" stroke-width="2" stroke-linecap="round"/>
+            <path d="M54 104h32" stroke="#655c49" stroke-width="2" stroke-linecap="round"/>
+            <circle cx="70" cy="60" r="5" fill="#d9932e"/>
+            <path d="M146 40c-20-12-44-14-64-6v62c20-8 44-6 64 6Z" fill="#f9f3e6" stroke="#655c49" stroke-width="2" stroke-linejoin="round"/>
+            <path d="M146 40c20-12 44-14 64-6v62c-20-8-44-6-64 6Z" fill="#efe6d4" stroke="#655c49" stroke-width="2" stroke-linejoin="round"/>
+            <path d="M146 40v62" stroke="#655c49" stroke-width="2"/>
+            <path d="M96 52c12-4 26-4 38 2M96 66c12-4 26-4 38 2M96 80c12-4 26-4 38 2" stroke="rgba(101,92,73,0.55)" stroke-width="2" fill="none" stroke-linecap="round"/>
+            <path d="M158 52c12-4 26-4 38-1M158 66c12-4 26-4 38-1M158 80c12-4 26-4 38-1" stroke="rgba(101,92,73,0.55)" stroke-width="2" fill="none" stroke-linecap="round"/>
+            <path d="M196 88l22 22" stroke="#655c49" stroke-width="3" stroke-linecap="round"/>
+            <path d="M218 110l-3 8 8-3Z" fill="#ece1cb" stroke="#655c49" stroke-width="1.5" stroke-linejoin="round"/>
+            <path d="M64 108h168" stroke="#655c49" stroke-width="2" stroke-linecap="round" opacity="0.45"/>
+          </svg>
+          <h2 class="empty-title">Roleplay chat with your own character</h2>
+          <p class="empty-sub">Set the name, persona and setting, then write the first line</p>
+          <div class="opener-chips" aria-label="Opening lines">
+            <button type="button" class="chip" data-opener="The rain has stopped, but the harbour lights are still out. Where do we start?">Harbour lights are out — where do we start</button>
+            <button type="button" class="chip" data-opener="You said the last letter was never delivered. Who was it for?">The letter that was never delivered</button>
+            <button type="button" class="chip" data-opener="Keep the lamp lit. Tell me what you found in the back room.">Keep the lamp lit — tell me what you found</button>
+            <button type="button" class="chip" data-opener="It is nearly midnight and the train is late again. What do we do while we wait?">Midnight train, running late again</button>
+          </div>
+        </div>
       </div>
 
       <p id="errorLine" class="error-line" role="alert" hidden></p>
@@ -92,6 +151,7 @@
         <label class="composer-label" for="messageInput">Message</label>
         <textarea id="messageInput" rows="3" placeholder="Write a line to continue"></textarea>
         <div class="composer-actions">
+          <button id="shortcutsBtn" type="button" class="btn btn-secondary btn-keycap" aria-label="Keyboard shortcuts" aria-haspopup="dialog">?</button>
           <button id="stopBtn" type="button" class="btn btn-secondary" disabled>
             <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/></svg>
             <span>Stop</span>
@@ -101,10 +161,150 @@
             <span>Send</span>
           </button>
         </div>
+        <div id="shortcutsPopover" class="shortcuts-popover" role="dialog" aria-label="Keyboard shortcuts" hidden>
+          <div class="popover-head">
+            <span>Keyboard shortcuts</span>
+            <button id="shortcutsClose" type="button" class="icon-btn" aria-label="Close shortcuts">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+            </button>
+          </div>
+          <ul class="shortcut-list">
+            <li><span><kbd>Enter</kbd></span><span>Send</span></li>
+            <li><span><kbd>Shift</kbd> <kbd>Enter</kbd></span><span>New line</span></li>
+            <li><span><kbd>Ctrl</kbd> <kbd>K</kbd></span><span>Focus message box</span></li>
+            <li><span><kbd>Esc</kbd></span><span>Stop reply</span></li>
+            <li><span><kbd>?</kbd></span><span>Shortcuts</span></li>
+          </ul>
+        </div>
       </form>
     </main>
-
   </div>
+
+  <aside class="rail rail-right" aria-label="Character and sampler settings">
+    <details id="characterPanel" class="panel" open>
+      <summary class="panel-title">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+        <span>Character</span>
+        <svg class="icon chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+      </summary>
+      <div class="panel-body">
+        <label class="field">
+          <span class="field-label">Name</span>
+          <input id="charName" class="text-input" type="text" placeholder="Mira" autocomplete="off">
+        </label>
+        <label class="field">
+          <span class="field-label">Persona</span>
+          <textarea id="charPersona" class="text-input" rows="4" placeholder="Who they are and how they speak"></textarea>
+        </label>
+        <label class="field">
+          <span class="field-label">Setting</span>
+          <textarea id="charSetting" class="text-input" rows="3" placeholder="Where this takes place"></textarea>
+        </label>
+        <label class="field">
+          <span class="field-label">First message</span>
+          <textarea id="charFirstMessage" class="text-input" rows="2" placeholder="First message they open with"></textarea>
+        </label>
+        <div class="character-actions">
+          <button id="newCharacterBtn" type="button" class="btn btn-secondary btn-small">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="M12 5v14"/></svg>
+            <span>New</span>
+          </button>
+          <button id="saveCharacterBtn" type="button" class="btn btn-primary btn-small">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M17 21v-7a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v7"/><path d="M7 3v4a1 1 0 0 0 1 1h7"/></svg>
+            <span>Save</span>
+          </button>
+          <button id="deleteCharacterBtn" type="button" class="btn btn-secondary btn-small">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+            <span>Delete</span>
+          </button>
+        </div>
+        <p class="hint">Applies when a new chat starts</p>
+      </div>
+    </details>
+
+    <details id="samplerPanel" class="panel" open>
+      <summary class="panel-title">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="19" x2="3" y1="20" y2="20"/><line x1="14" x2="2" y1="2" y2="6"/><line x1="8" x2="10" y1="10" y2="14"/><line x1="16" x2="18" y1="22" y2="18"/></svg>
+        <span>Sampler</span>
+        <svg class="icon chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+      </summary>
+      <div class="panel-body">
+        <div class="field sampler-row">
+          <label class="field-label" for="tempRange">Temperature</label>
+          <input id="tempRange" type="range" min="0" max="2" step="0.05" value="0.8">
+          <input id="tempNumber" class="number-input" type="number" min="0" max="2" step="0.05" value="0.8" aria-label="Temperature value">
+        </div>
+        <div class="field sampler-row">
+          <label class="field-label" for="topPRange">Top p</label>
+          <input id="topPRange" type="range" min="0" max="1" step="0.05" value="0.95">
+          <input id="topPNumber" class="number-input" type="number" min="0" max="1" step="0.05" value="0.95" aria-label="Top p value">
+        </div>
+        <div class="field sampler-row">
+          <label class="field-label" for="minPRange">Min p</label>
+          <input id="minPRange" type="range" min="0" max="1" step="0.05" value="0.05">
+          <input id="minPNumber" class="number-input" type="number" min="0" max="1" step="0.05" value="0.05" aria-label="Min p value">
+        </div>
+        <div class="field sampler-row">
+          <label class="field-label" for="maxTokens">Max tokens</label>
+          <span class="sampler-spacer" aria-hidden="true"></span>
+          <input id="maxTokens" class="number-input wide" type="number" min="1" max="4096" step="1" value="256">
+        </div>
+
+        <div class="preset-block">
+          <span class="field-label" id="presetLabel">Presets</span>
+          <div class="preset-save-row">
+            <input id="presetName" class="text-input" type="text" placeholder="Preset name" aria-label="Preset name" autocomplete="off">
+            <button id="savePresetBtn" type="button" class="btn btn-secondary btn-small">Save</button>
+          </div>
+          <ul id="presetList" class="preset-list" aria-labelledby="presetLabel"></ul>
+          <p id="presetNote" class="hint">No saved presets yet</p>
+        </div>
+      </div>
+    </details>
+
+    <details id="worldInfoPanel" class="panel" open>
+      <summary class="panel-title">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>
+        <span>World info</span>
+        <svg class="icon chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+      </summary>
+      <div class="panel-body">
+        <ul id="worldInfoList" class="worldinfo-list"></ul>
+        <button id="addWorldInfoBtn" type="button" class="btn btn-secondary btn-small btn-block">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="M12 5v14"/></svg>
+          <span>Add entry</span>
+        </button>
+        <p class="hint">Saved per character name on this device. Enabled entries are sent with each message.</p>
+      </div>
+    </details>
+
+    <details id="displayPanel" class="panel" open>
+      <summary class="panel-title">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+        <span>Display</span>
+        <svg class="icon chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+      </summary>
+      <div class="panel-body">
+        <label class="field">
+          <span class="field-label">Density</span>
+          <select id="densitySelect" class="text-input">
+            <option value="comfortable">Comfortable</option>
+            <option value="compact">Compact</option>
+          </select>
+        </label>
+        <div class="field sampler-row">
+          <label class="field-label" for="fontSizeRange">Font size</label>
+          <input id="fontSizeRange" type="range" min="13" max="19" step="1" value="15">
+          <span id="fontSizeValue" class="number-input wide font-size-value">15</span>
+        </div>
+        <label class="check-row">
+          <input id="autoScrollToggle" type="checkbox" checked>
+          <span>Auto-scroll</span>
+        </label>
+      </div>
+    </details>
+  </aside>
+
 </div>
 <script src="app.js"></script>
 </body>
