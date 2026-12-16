@@ -1,14 +1,28 @@
-//! rpchat-core: minimal llama.cpp engine wrapper (phase-2 spike).
+//! rpchat-core: llama.cpp engine wrapper with streaming generation and
+//! incremental chat sessions (phase 3a).
 //!
-//! Loads a GGUF model (mmap), builds a fresh [`LlamaContext`] per
-//! [`Engine::generate`] call, prefills the prompt in one batch, then
-//! autoregressively samples up to `max_tokens`. Keeping the context
-//! inside `generate` avoids a self-referential `Engine` (context borrows
-//! the model); a persistent context is a phase-3 concern.
-//!
-//! Known spike limitations: the prompt is decoded in a single batch
-//! (batch size is widened to fit it; no chunking), and there is no
-//! streaming callback — output tokens are detokenized once at the end.
+//! API summary:
+//! - [`Engine::load`] loads a GGUF model (mmap). `EngineConfig` carries the
+//!   same knobs (`n_ctx`, threads, `gpu_layers`, batch size) for callers
+//!   that want the struct form.
+//! - [`Engine::generate_stream`] / [`Engine::generate_stream_msgs`] stream
+//!   detokenized pieces through an `FnMut(&str)` callback (flushed by the
+//!   caller per piece for token streaming) and return [`GenStats`].
+//!   [`Engine::generate`] keeps the phase-2 signature as a wrapper.
+//! - Chat-template rendering happens inside the core:
+//!   [`Engine::render_chat`] first tries the template baked into the GGUF
+//!   via llama-cpp-2's `chat_template` / `apply_chat_template` (available
+//!   in 0.1.161), falling back to manual ChatML rendering
+//!   ([`render_chatml`]) when the model has no template or applying it
+//!   fails. The target Qwen model uses ChatML, which is exactly the
+//!   fallback format.
+//! - [`Session`] holds a persistent `LlamaContext`, the rendered message
+//!   history, the token ids fed to KV (`kv_len` of them), and the full
+//!   token history including sampled tokens. Each turn re-renders the
+//!   whole history, tokenizes it, and verifies the cached tokens are a
+//!   prefix of the new rendering (rig-r7 style): on a match only the
+//!   suffix is fed; on a mismatch the KV cache is cleared and the whole
+//!   prompt is re-fed ("rebuild").
 
 use std::fmt;
 use std::num::NonZeroU32;
@@ -16,19 +30,28 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use llama_cpp_2::context::params::LlamaContextParams;
+use llama_cpp_2::context::LlamaContext;
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::params::LlamaModelParams;
-use llama_cpp_2::model::LlamaModel;
+use llama_cpp_2::model::{LlamaChatMessage, LlamaModel};
 use llama_cpp_2::sampling::LlamaSampler;
+use llama_cpp_2::token::LlamaToken;
+use llama_cpp_2::vocab::LlamaVocab;
 
-/// Context-size / threading options taken at model load time.
+/// Context-size / threading / offload options taken at model load time.
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
     pub n_ctx: u32,
     /// `None` keeps llama.cpp's own default thread count.
     pub n_threads: Option<i32>,
     pub n_threads_batch: Option<i32>,
+    /// Max tokens per decode batch (prefill is chunked to this size).
+    /// `0` is normalized to 512 at load.
+    pub n_batch: u32,
+    /// Layers to offload to GPU. `0` leaves llama.cpp's default (CPU-only
+    /// builds offload nothing); only applied when > 0.
+    pub gpu_layers: u32,
 }
 
 impl Default for EngineConfig {
@@ -37,18 +60,26 @@ impl Default for EngineConfig {
             n_ctx: 2048,
             n_threads: None,
             n_threads_batch: None,
+            n_batch: 512,
+            gpu_layers: 0,
         }
     }
 }
 
 /// Sampler knobs. Defaults match the design spec's RP preset family
 /// (temp 0.8 / top-p 0.95 / min-p 0.05).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct SamplerParams {
     pub temperature: f32,
     pub top_p: f32,
     pub min_p: f32,
     pub seed: u32,
+    /// Max tokens to generate per call. Must be > 0.
+    pub max_tokens: usize,
+    /// Stop strings: generation stops when the accumulated reply contains
+    /// one (the reply is truncated before it, and streamed pieces that are
+    /// a prefix of a stop string are held back until it is decided).
+    pub stop_seqs: Vec<String>,
 }
 
 impl Default for SamplerParams {
@@ -58,18 +89,51 @@ impl Default for SamplerParams {
             top_p: 0.95,
             min_p: 0.05,
             seed: 1234,
+            max_tokens: 256,
+            stop_seqs: Vec::new(),
         }
     }
 }
 
-/// Token counts and timings for one [`Engine::generate`] call.
+/// One chat message for template rendering / session history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatMsg {
+    pub role: String,
+    pub content: String,
+}
+
+impl ChatMsg {
+    pub fn new(role: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: role.into(),
+            content: content.into(),
+        }
+    }
+    pub fn system(content: impl Into<String>) -> Self {
+        Self::new("system", content)
+    }
+    pub fn user(content: impl Into<String>) -> Self {
+        Self::new("user", content)
+    }
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self::new("assistant", content)
+    }
+}
+
+/// Token counts and timings for one generation call.
+///
+/// `prompt_tokens` is the number of prompt tokens actually decoded during
+/// this call (for a fresh context: the whole prompt; for a [`Session`]
+/// turn: only the newly fed suffix). `cached_tokens` is how many prompt
+/// tokens were already in the KV cache (0 for fresh contexts).
 #[derive(Debug, Clone, Copy)]
 pub struct GenStats {
     pub prompt_tokens: usize,
+    pub cached_tokens: usize,
     pub gen_tokens: usize,
-    /// Total time inside `generate` (prompt prefill + generation).
+    /// Total time inside the generation call (prefill fed + generation).
     pub elapsed: Duration,
-    /// Time to decode the prompt batch only.
+    /// Time to decode the prompt tokens fed by this call.
     pub prompt_elapsed: Duration,
     /// Time from end of prefill to end of generation.
     pub gen_elapsed: Duration,
@@ -116,6 +180,125 @@ fn err<T>(msg: impl Into<String>) -> Result<T> {
     Err(EngineError(msg.into()))
 }
 
+fn validate_sampler(sp: &SamplerParams) -> Result<()> {
+    if !sp.temperature.is_finite() || sp.temperature < 0.0 {
+        return err(format!("invalid temperature {}", sp.temperature));
+    }
+    if !(sp.top_p > 0.0 && sp.top_p <= 1.0) {
+        return err(format!("invalid top_p {} (want 0 < p <= 1)", sp.top_p));
+    }
+    if !(sp.min_p >= 0.0 && sp.min_p <= 1.0) {
+        return err(format!("invalid min_p {} (want 0 <= p <= 1)", sp.min_p));
+    }
+    if sp.max_tokens == 0 {
+        return err("max_tokens must be > 0");
+    }
+    if sp.stop_seqs.iter().any(|s| s.is_empty()) {
+        return err("stop_seqs must not contain empty strings");
+    }
+    Ok(())
+}
+
+/// Manual ChatML rendering (the Qwen template format). Used as the
+/// fallback when the GGUF carries no usable chat template.
+pub fn render_chatml(messages: &[ChatMsg], add_generation_prompt: bool) -> String {
+    let mut out = String::new();
+    for msg in messages {
+        out.push_str("<|im_start|>");
+        out.push_str(&msg.role);
+        out.push('\n');
+        out.push_str(&msg.content);
+        out.push_str("<|im_end|>\n");
+    }
+    if add_generation_prompt {
+        out.push_str("<|im_start|>assistant\n");
+    }
+    out
+}
+
+/// Length of the longest common prefix of two token sequences.
+pub fn common_prefix_len(a: &[LlamaToken], b: &[LlamaToken]) -> usize {
+    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+}
+
+/// Decide where feeding resumes for an incremental turn.
+///
+/// Returns `(feed_start, rebuild)`: if the first `kv_len` cached tokens are
+/// a prefix of the newly rendered tokens (and there is at least one new
+/// token to feed), feeding resumes at `kv_len` and the KV cache is kept.
+/// Otherwise the caller must clear the KV cache and feed from 0.
+pub fn feed_plan(kv_len: usize, history: &[LlamaToken], rendered: &[LlamaToken]) -> (usize, bool) {
+    if kv_len == 0 {
+        return (0, false);
+    }
+    if rendered.len() <= kv_len {
+        return (0, true);
+    }
+    if common_prefix_len(history, rendered) >= kv_len {
+        (kv_len, false)
+    } else {
+        (0, true)
+    }
+}
+
+/// Earliest byte position of any stop string in `text`, if any.
+pub fn find_stop(text: &str, stops: &[String]) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for stop in stops {
+        if stop.is_empty() {
+            continue;
+        }
+        if let Some(pos) = text.find(stop.as_str()) {
+            best = Some(best.map_or(pos, |b: usize| b.min(pos)));
+        }
+    }
+    best
+}
+
+/// Length of the longest suffix of `text` that is a proper prefix of some
+/// stop string. Streamed output holds this much back so a stop string is
+/// never partially emitted before it is recognized.
+pub fn stop_holdback_len(text: &str, stops: &[String]) -> usize {
+    let mut best = 0usize;
+    for stop in stops {
+        if stop.len() < 2 {
+            continue;
+        }
+        let max_k = text.len().min(stop.len() - 1);
+        for k in (1..=max_k).rev() {
+            let start = text.len() - k;
+            if text.is_char_boundary(start) && stop.starts_with(&text[start..]) {
+                best = best.max(k);
+                break;
+            }
+        }
+    }
+    best
+}
+
+/// Drain the longest valid UTF-8 prefix from `bytes`, leaving an incomplete
+/// trailing sequence in place (used to stream BPE pieces that may split a
+/// multi-byte character). Invalid bytes are replaced lossily.
+pub fn take_completed_utf8(bytes: &mut Vec<u8>) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(valid) => {
+            let s = valid.to_owned();
+            bytes.clear();
+            s
+        }
+        Err(e) => {
+            let valid_up_to = e.valid_up_to();
+            let end = match e.error_len() {
+                Some(len) => (valid_up_to + len).min(bytes.len()),
+                None => valid_up_to, // incomplete trailing sequence: keep it
+            };
+            let s = String::from_utf8_lossy(&bytes[..end]).into_owned();
+            bytes.drain(..end);
+            s
+        }
+    }
+}
+
 pub struct Engine {
     backend: LlamaBackend,
     model: LlamaModel,
@@ -123,13 +306,42 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// Load a GGUF model from `path` (memory-mapped) with `config`.
-    pub fn load(path: &Path, config: EngineConfig) -> Result<Self> {
+    /// Load a GGUF model from `path` (memory-mapped).
+    ///
+    /// `n_ctx` is the context size, `n_threads` the thread count (`None`
+    /// keeps llama.cpp's default), `gpu_layers` the layers to offload
+    /// (0 = none / llama.cpp default).
+    pub fn load(
+        path: &Path,
+        n_ctx: u32,
+        n_threads: Option<i32>,
+        gpu_layers: u32,
+    ) -> Result<Self> {
+        Self::load_with_config(
+            path,
+            EngineConfig {
+                n_ctx,
+                n_threads,
+                n_threads_batch: n_threads,
+                n_batch: 512,
+                gpu_layers,
+            },
+        )
+    }
+
+    /// Load with a full [`EngineConfig`] (the phase-2 form).
+    pub fn load_with_config(path: &Path, mut config: EngineConfig) -> Result<Self> {
         if config.n_ctx == 0 {
             return err("n_ctx must be > 0");
         }
+        if config.n_batch == 0 {
+            config.n_batch = 512;
+        }
         let backend = LlamaBackend::init().map_err(|e| EngineError(format!("backend init: {e}")))?;
-        let model_params = LlamaModelParams::default().with_use_mmap(true);
+        let mut model_params = LlamaModelParams::default().with_use_mmap(true);
+        if config.gpu_layers > 0 {
+            model_params = model_params.with_n_gpu_layers(config.gpu_layers);
+        }
         let model = LlamaModel::load_from_file(&backend, path, &model_params)
             .map_err(|e| EngineError(format!("load model {}: {e}", path.display())))?;
         Ok(Self {
@@ -144,7 +356,123 @@ impl Engine {
         self.model.n_ctx_train()
     }
 
-    /// Generate up to `max_tokens` tokens for `prompt`.
+    pub fn config(&self) -> &EngineConfig {
+        &self.config
+    }
+
+    fn batch_cap(&self) -> usize {
+        (self.config.n_batch as usize)
+            .min(self.config.n_ctx as usize)
+            .max(1)
+    }
+
+    fn new_context(&self) -> Result<LlamaContext<'_>> {
+        let mut ctx_params = LlamaContextParams::default()
+            .with_n_ctx(NonZeroU32::new(self.config.n_ctx))
+            .with_n_batch(self.batch_cap() as u32);
+        if let Some(n) = self.config.n_threads {
+            ctx_params = ctx_params.with_n_threads(n);
+        }
+        if let Some(n) = self.config.n_threads_batch.or(self.config.n_threads) {
+            ctx_params = ctx_params.with_n_threads_batch(n);
+        }
+        self.model
+            .new_context(&self.backend, ctx_params)
+            .map_err(|e| EngineError(format!("create context: {e}")))
+    }
+
+    fn tokenize(&self, text: &str) -> Vec<LlamaToken> {
+        self.model.vocab().tokenize(text.as_bytes(), true, true)
+    }
+
+    /// Render chat messages to a prompt string. Tries the GGUF's baked-in
+    /// chat template (llama-cpp-2 `apply_chat_template`) first; falls back
+    /// to manual ChatML ([`render_chatml`]) if the model has no template
+    /// or applying it fails.
+    pub fn render_chat(
+        &self,
+        messages: &[ChatMsg],
+        add_generation_prompt: bool,
+    ) -> Result<String> {
+        if let Ok(tmpl) = self.model.chat_template(None) {
+            let mut msgs: Vec<LlamaChatMessage> = Vec::with_capacity(messages.len());
+            let mut build_ok = true;
+            for m in messages {
+                match LlamaChatMessage::new(m.role.clone(), m.content.clone()) {
+                    Ok(msg) => msgs.push(msg),
+                    Err(_) => {
+                        build_ok = false;
+                        break;
+                    }
+                }
+            }
+            if build_ok {
+                if let Ok(s) =
+                    self.model.apply_chat_template(&tmpl, &msgs, add_generation_prompt)
+                {
+                    return Ok(s);
+                }
+            }
+        }
+        Ok(render_chatml(messages, add_generation_prompt))
+    }
+
+    /// Create a fresh incremental session bound to this engine.
+    pub fn new_session(&self) -> Result<Session<'_>> {
+        Session::new(self)
+    }
+
+    /// Create a session with an optional system message.
+    pub fn new_session_with_system(&self, system: Option<&str>) -> Result<Session<'_>> {
+        Session::with_system(self, system)
+    }
+
+    /// Generate for a raw prompt string, streaming pieces to `on_token`.
+    /// Returns stats only; the reply text is the concatenation of pieces
+    /// (minus any stop-string tail, which is held back / truncated).
+    /// `sampler.max_tokens` caps generation.
+    pub fn generate_stream(
+        &self,
+        prompt: &str,
+        sampler: &SamplerParams,
+        mut on_token: impl FnMut(&str),
+    ) -> Result<GenStats> {
+        let (_, stats) = self.generate_internal(prompt, sampler, &mut on_token)?;
+        Ok(stats)
+    }
+
+    /// Generate for chat messages: renders them with the chat template
+    /// (generation prompt added), then streams like [`Self::generate_stream`].
+    pub fn generate_stream_msgs(
+        &self,
+        messages: &[ChatMsg],
+        sampler: &SamplerParams,
+        mut on_token: impl FnMut(&str),
+    ) -> Result<GenStats> {
+        if messages.is_empty() {
+            return err("empty messages");
+        }
+        let prompt = self.render_chat(messages, true)?;
+        let (_, stats) = self.generate_internal(&prompt, sampler, &mut on_token)?;
+        Ok(stats)
+    }
+
+    /// Non-streaming generate for chat messages. Returns reply + stats.
+    pub fn generate_msgs(
+        &self,
+        messages: &[ChatMsg],
+        sampler: &SamplerParams,
+    ) -> Result<(String, GenStats)> {
+        if messages.is_empty() {
+            return err("empty messages");
+        }
+        let prompt = self.render_chat(messages, true)?;
+        self.generate_internal(&prompt, sampler, &mut |_| {})
+    }
+
+    /// Generate up to `max_tokens` tokens for `prompt` (phase-2 signature,
+    /// kept as a wrapper over the streaming path; the explicit
+    /// `max_tokens` argument wins over `sampler.max_tokens`).
     ///
     /// Returns the detokenized text (end-of-generation token excluded)
     /// plus [`GenStats`].
@@ -154,100 +482,383 @@ impl Engine {
         max_tokens: usize,
         sampler_params: &SamplerParams,
     ) -> Result<(String, GenStats)> {
-        let sp = sampler_params;
-        if !sp.temperature.is_finite() || sp.temperature < 0.0 {
-            return err(format!("invalid temperature {}", sp.temperature));
-        }
-        if !(sp.top_p > 0.0 && sp.top_p <= 1.0) {
-            return err(format!("invalid top_p {} (want 0 < p <= 1)", sp.top_p));
-        }
-        if !(sp.min_p >= 0.0 && sp.min_p <= 1.0) {
-            return err(format!("invalid min_p {} (want 0 <= p <= 1)", sp.min_p));
-        }
+        let mut sp = sampler_params.clone();
+        sp.max_tokens = max_tokens;
+        self.generate_internal(prompt, &sp, &mut |_| {})
+    }
 
-        let vocab = self.model.vocab();
-        let prompt_tokens = vocab.tokenize(prompt.as_bytes(), true, true);
+    fn generate_internal(
+        &self,
+        prompt: &str,
+        sampler: &SamplerParams,
+        on_token: &mut dyn FnMut(&str),
+    ) -> Result<(String, GenStats)> {
+        validate_sampler(sampler)?;
+        let prompt_tokens = self.tokenize(prompt);
         if prompt_tokens.is_empty() {
             return err("empty prompt");
         }
         let prompt_len = prompt_tokens.len();
-        if prompt_len + max_tokens > self.config.n_ctx as usize {
+        if prompt_len + sampler.max_tokens > self.config.n_ctx as usize {
             return err(format!(
-                "prompt ({prompt_len} tokens) + max_tokens ({max_tokens}) exceeds n_ctx ({})",
-                self.config.n_ctx
+                "prompt ({prompt_len} tokens) + max_tokens ({}) exceeds n_ctx ({})",
+                sampler.max_tokens, self.config.n_ctx
             ));
         }
 
-        // Batch must hold the whole prompt in this spike; n_ubatch stays at
-        // its 512 default, so n_batch is floored at 512.
-        let n_batch = (prompt_len as u32).max(512);
-        let mut ctx_params = LlamaContextParams::default()
-            .with_n_ctx(NonZeroU32::new(self.config.n_ctx))
-            .with_n_batch(n_batch);
-        if let Some(n) = self.config.n_threads {
-            ctx_params = ctx_params.with_n_threads(n);
-        }
-        if let Some(n) = self.config.n_threads_batch.or(self.config.n_threads) {
-            ctx_params = ctx_params.with_n_threads_batch(n);
-        }
-        let mut ctx = self
-            .model
-            .new_context(&self.backend, ctx_params)
-            .map_err(|e| EngineError(format!("create context: {e}")))?;
-
-        let batch_cap = n_batch as usize;
+        let mut ctx = self.new_context()?;
+        let batch_cap = self.batch_cap();
         let mut batch = LlamaBatch::new(batch_cap, 1);
-        let last = (prompt_len - 1) as i32;
-        for (i, token) in prompt_tokens.into_iter().enumerate() {
-            batch
-                .add(token, i as i32, &[0], i as i32 == last)
-                .map_err(|e| EngineError(format!("batch add prompt token: {e}")))?;
-        }
 
         let t_start = Instant::now();
-        ctx.decode(&mut batch)
-            .map_err(|e| EngineError(format!("decode prompt: {e}")))?;
+        decode_tokens(&mut ctx, &mut batch, &prompt_tokens, 0, batch_cap)?;
         let prompt_elapsed = t_start.elapsed();
         let t_gen_start = Instant::now();
 
-        let mut sampler = build_sampler(sp);
-        let mut output_tokens = Vec::with_capacity(max_tokens);
-        let mut n_cur = prompt_len as i32;
-
-        for _ in 0..max_tokens {
-            let token = sampler.sample(&ctx, batch.n_tokens() - 1);
-            sampler.accept(token);
-            if vocab.is_eog(token) {
-                break;
-            }
-            output_tokens.push(token);
-            if output_tokens.len() == max_tokens {
-                break;
-            }
-            batch.clear();
-            batch
-                .add(token, n_cur, &[0], true)
-                .map_err(|e| EngineError(format!("batch add generated token: {e}")))?;
-            ctx.decode(&mut batch)
-                .map_err(|e| EngineError(format!("decode generated token: {e}")))?;
-            n_cur += 1;
-        }
+        let vocab = self.model.vocab();
+        let run = run_generation(
+            &mut ctx,
+            &vocab,
+            prompt_len as i32,
+            &mut batch,
+            sampler,
+            on_token,
+            batch_cap,
+        )?;
 
         let gen_elapsed = t_gen_start.elapsed();
-        let bytes = vocab.detokenize(&output_tokens, true, true);
-        let text = String::from_utf8_lossy(&bytes).into_owned();
-
         Ok((
-            text,
+            run.text,
             GenStats {
                 prompt_tokens: prompt_len,
-                gen_tokens: output_tokens.len(),
+                cached_tokens: 0,
+                gen_tokens: run.tokens.len(),
                 elapsed: t_start.elapsed(),
                 prompt_elapsed,
                 gen_elapsed,
             },
         ))
     }
+}
+
+/// An incremental chat session: a persistent context plus the message and
+/// token history needed to feed only new tokens per turn.
+pub struct Session<'engine> {
+    engine: &'engine Engine,
+    ctx: LlamaContext<'engine>,
+    system: Option<String>,
+    messages: Vec<ChatMsg>,
+    /// Tokens of the last rendered prompt followed by the sampled reply
+    /// tokens (and the EOG token, if generation ended on one). The first
+    /// `kv_len` of these are in the KV cache; the rest were sampled but
+    /// not fed yet.
+    token_history: Vec<LlamaToken>,
+    /// Number of leading `token_history` tokens present in the KV cache.
+    kv_len: usize,
+}
+
+impl<'engine> Session<'engine> {
+    pub fn new(engine: &'engine Engine) -> Result<Self> {
+        Self::with_system(engine, None)
+    }
+
+    pub fn with_system(engine: &'engine Engine, system: Option<&str>) -> Result<Self> {
+        let ctx = engine.new_context()?;
+        let messages = match system {
+            Some(s) => vec![ChatMsg::system(s.to_owned())],
+            None => Vec::new(),
+        };
+        Ok(Self {
+            engine,
+            ctx,
+            system: system.map(str::to_owned),
+            messages,
+            token_history: Vec::new(),
+            kv_len: 0,
+        })
+    }
+
+    pub fn engine(&self) -> &Engine {
+        self.engine
+    }
+
+    pub fn messages(&self) -> &[ChatMsg] {
+        &self.messages
+    }
+
+    /// Tokens currently resident in the KV cache.
+    pub fn kv_len(&self) -> usize {
+        self.kv_len
+    }
+
+    /// Full token history (rendered prompt + sampled tokens, last turn).
+    pub fn token_history(&self) -> &[LlamaToken] {
+        &self.token_history
+    }
+
+    /// Clear the KV cache and history, keeping only the system message
+    /// (if any). The next turn re-feeds the whole prompt.
+    pub fn reset(&mut self) {
+        self.ctx.clear_kv_cache();
+        self.messages = match &self.system {
+            Some(s) => vec![ChatMsg::system(s.clone())],
+            None => Vec::new(),
+        };
+        self.token_history.clear();
+        self.kv_len = 0;
+    }
+
+    fn invalidate_cache(&mut self) {
+        self.ctx.clear_kv_cache();
+        self.token_history.clear();
+        self.kv_len = 0;
+    }
+
+    /// One chat turn: append `user_text`, render the full history, feed
+    /// only the new suffix (prefix-verified against the cached tokens;
+    /// full rebuild on mismatch), generate a reply, and append it to the
+    /// history. Pieces stream to `on_token`; returns `(reply, stats)`
+    /// where `stats.prompt_tokens` is the number of tokens fed this turn
+    /// and `stats.cached_tokens` the number reused from KV.
+    ///
+    /// On error the KV/token cache is invalidated (messages are kept), so
+    /// the next turn rebuilds from scratch; call [`Self::reset`] if the
+    /// history itself should also be discarded.
+    pub fn chat_turn(
+        &mut self,
+        user_text: &str,
+        sampler: &SamplerParams,
+        mut on_token: impl FnMut(&str),
+    ) -> Result<(String, GenStats)> {
+        validate_sampler(sampler)?;
+        if user_text.is_empty() {
+            return err("empty user_text");
+        }
+        let n_ctx = self.engine.config.n_ctx as usize;
+
+        let mut candidate = self.messages.clone();
+        candidate.push(ChatMsg::user(user_text));
+        let rendered = self.engine.render_chat(&candidate, true)?;
+        let rendered_tokens = self.engine.tokenize(&rendered);
+        if rendered_tokens.is_empty() {
+            return err("empty rendered prompt");
+        }
+        if rendered_tokens.len() + sampler.max_tokens > n_ctx {
+            return err(format!(
+                "prompt ({} tokens) + max_tokens ({}) exceeds n_ctx ({n_ctx})",
+                rendered_tokens.len(),
+                sampler.max_tokens
+            ));
+        }
+
+        let (feed_start, rebuild) =
+            feed_plan(self.kv_len, &self.token_history, &rendered_tokens);
+        if rebuild {
+            self.ctx.clear_kv_cache();
+            self.token_history.clear();
+            self.kv_len = 0;
+        }
+        let cached_tokens = self.kv_len;
+        debug_assert_eq!(feed_start, cached_tokens);
+        let suffix = &rendered_tokens[feed_start..];
+        if suffix.is_empty() {
+            // feed_plan guarantees this cannot happen; be loud if it does.
+            self.invalidate_cache();
+            return err("internal: empty incremental suffix");
+        }
+
+        // Commit the user message only once the size check passed.
+        self.messages = candidate;
+
+        let batch_cap = self.engine.batch_cap();
+        let mut batch = LlamaBatch::new(batch_cap, 1);
+        let t_start = Instant::now();
+        if let Err(e) = decode_tokens(&mut self.ctx, &mut batch, suffix, feed_start as i32, batch_cap)
+        {
+            self.invalidate_cache();
+            return Err(e);
+        }
+        let prompt_elapsed = t_start.elapsed();
+        let t_gen_start = Instant::now();
+
+        let run = {
+            let vocab = self.engine.model.vocab();
+            match run_generation(
+                &mut self.ctx,
+                &vocab,
+                rendered_tokens.len() as i32,
+                &mut batch,
+                sampler,
+                &mut on_token,
+                batch_cap,
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    self.invalidate_cache();
+                    return Err(e);
+                }
+            }
+        };
+        let gen_elapsed = t_gen_start.elapsed();
+
+        // New cached state: rendered prompt tokens (first
+        // `rendered_tokens.len()` are now in KV except any sampled-but-
+        // unfed tail), then the sampled reply tokens, then the EOG token
+        // if generation ended on one (also not fed yet; the next turn's
+        // rendering contains it and prefix-verify will feed it then).
+        let mut history = rendered_tokens.clone();
+        history.extend(run.tokens.iter().copied());
+        if let Some(eog) = run.eog {
+            history.push(eog);
+        }
+        self.token_history = history;
+        self.kv_len = rendered_tokens.len() + run.fed_tokens;
+
+        let stats = GenStats {
+            prompt_tokens: suffix.len(),
+            cached_tokens,
+            gen_tokens: run.tokens.len(),
+            elapsed: t_start.elapsed(),
+            prompt_elapsed,
+            gen_elapsed,
+        };
+        self.messages.push(ChatMsg::assistant(run.text.clone()));
+        Ok((run.text, stats))
+    }
+}
+
+/// Decode `tokens` at positions `start_pos..` in chunks of at most
+/// `batch_cap`. Only the very last token overall gets `logits = true`.
+/// On return, `batch` holds the last chunk (for sampler indexing).
+fn decode_tokens(
+    ctx: &mut LlamaContext,
+    batch: &mut LlamaBatch,
+    tokens: &[LlamaToken],
+    start_pos: i32,
+    batch_cap: usize,
+) -> Result<()> {
+    if tokens.is_empty() {
+        return err("decode_tokens: no tokens");
+    }
+    let total_chunks = tokens.len().div_ceil(batch_cap);
+    for (chunk_idx, chunk) in tokens.chunks(batch_cap).enumerate() {
+        batch.clear();
+        let is_last_chunk = chunk_idx + 1 == total_chunks;
+        for (j, token) in chunk.iter().enumerate() {
+            let pos = start_pos + (chunk_idx * batch_cap + j) as i32;
+            let logits = is_last_chunk && j + 1 == chunk.len();
+            batch
+                .add(*token, pos, &[0], logits)
+                .map_err(|e| EngineError(format!("batch add prompt token: {e}")))?;
+        }
+        ctx.decode(batch)
+            .map_err(|e| EngineError(format!("decode prompt: {e}")))?;
+    }
+    Ok(())
+}
+
+struct GenRun {
+    text: String,
+    /// All sampled non-EOG tokens, in order (including a final unfed
+    /// token when stopping on max_tokens / stop string).
+    tokens: Vec<LlamaToken>,
+    eog: Option<LlamaToken>,
+    /// How many of `tokens` were fed back through decode.
+    fed_tokens: usize,
+}
+
+/// Sampling loop. `batch` must hold the just-decoded chunk whose last
+/// token should be sampled from; `start_pos` is the position the next
+/// generated token will occupy. Streams pieces to `on_token` (with
+/// stop-string holdback) and returns the authoritative reply text.
+fn run_generation(
+    ctx: &mut LlamaContext,
+    vocab: &LlamaVocab,
+    start_pos: i32,
+    batch: &mut LlamaBatch,
+    sampler: &SamplerParams,
+    on_token: &mut dyn FnMut(&str),
+    _batch_cap: usize,
+) -> Result<GenRun> {
+    let mut chain = build_sampler(sampler);
+    let mut text = String::new();
+    let mut emitted = 0usize;
+    let mut pending_bytes: Vec<u8> = Vec::new();
+    let mut tokens: Vec<LlamaToken> = Vec::with_capacity(sampler.max_tokens);
+    let mut fed_tokens = 0usize;
+    let mut eog: Option<LlamaToken> = None;
+    let mut stopped_by_stop = false;
+    let mut n_cur = start_pos;
+    let mut sample_idx = batch.n_tokens() - 1;
+
+    for _ in 0..sampler.max_tokens {
+        let token = chain.sample(ctx, sample_idx);
+        chain.accept(token);
+        if vocab.is_eog(token) {
+            eog = Some(token);
+            break;
+        }
+        tokens.push(token);
+
+        pending_bytes.extend(vocab.token_to_piece(token, false, None));
+        let completed = take_completed_utf8(&mut pending_bytes);
+        if !completed.is_empty() {
+            text.push_str(&completed);
+            if let Some(pos) = find_stop(&text, &sampler.stop_seqs) {
+                if pos > emitted {
+                    let piece = text[emitted..pos].to_string();
+                    on_token(&piece);
+                }
+                text.truncate(pos);
+                stopped_by_stop = true;
+                break;
+            }
+            let hold = stop_holdback_len(&text, &sampler.stop_seqs);
+            let emit_end = text.len() - hold;
+            if emit_end > emitted {
+                let piece = text[emitted..emit_end].to_string();
+                on_token(&piece);
+                emitted = emit_end;
+            }
+        }
+
+        if tokens.len() >= sampler.max_tokens {
+            break;
+        }
+        batch.clear();
+        batch
+            .add(token, n_cur, &[0], true)
+            .map_err(|e| EngineError(format!("batch add generated token: {e}")))?;
+        ctx.decode(batch)
+            .map_err(|e| EngineError(format!("decode generated token: {e}")))?;
+        n_cur += 1;
+        fed_tokens += 1;
+        sample_idx = 0;
+    }
+
+    if !stopped_by_stop {
+        if !pending_bytes.is_empty() {
+            let lossy = String::from_utf8_lossy(&pending_bytes).into_owned();
+            text.push_str(&lossy);
+        }
+        if let Some(pos) = find_stop(&text, &sampler.stop_seqs) {
+            if pos > emitted {
+                let piece = text[emitted..pos].to_string();
+                on_token(&piece);
+            }
+            text.truncate(pos);
+        } else if text.len() > emitted {
+            let piece = text[emitted..].to_string();
+            on_token(&piece);
+        }
+    }
+
+    Ok(GenRun {
+        text,
+        tokens,
+        eog,
+        fed_tokens,
+    })
 }
 
 fn build_sampler(sp: &SamplerParams) -> LlamaSampler {
@@ -264,4 +875,136 @@ fn build_sampler(sp: &SamplerParams) -> LlamaSampler {
     chain.push(LlamaSampler::temp(sp.temperature));
     chain.push(LlamaSampler::dist(sp.seed));
     LlamaSampler::chain_simple(chain)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn toks(ids: &[i32]) -> Vec<LlamaToken> {
+        ids.iter().map(|&i| LlamaToken::new(i)).collect()
+    }
+
+    #[test]
+    fn render_chatml_with_generation_prompt() {
+        let msgs = vec![
+            ChatMsg::system("You are Mira."),
+            ChatMsg::user("Hello?"),
+        ];
+        let rendered = render_chatml(&msgs, true);
+        assert_eq!(
+            rendered,
+            "<|im_start|>system\nYou are Mira.<|im_end|>\n\
+             <|im_start|>user\nHello?<|im_end|>\n\
+             <|im_start|>assistant\n"
+        );
+    }
+
+    #[test]
+    fn render_chatml_without_generation_prompt_and_with_assistant() {
+        let msgs = vec![
+            ChatMsg::user("Hi"),
+            ChatMsg::assistant("Hello there."),
+            ChatMsg::user("Again?"),
+        ];
+        let rendered = render_chatml(&msgs, false);
+        assert_eq!(
+            rendered,
+            "<|im_start|>user\nHi<|im_end|>\n\
+             <|im_start|>assistant\nHello there.<|im_end|>\n\
+             <|im_start|>user\nAgain?<|im_end|>\n"
+        );
+        assert!(!rendered.ends_with("assistant\n"));
+    }
+
+    #[test]
+    fn feed_plan_incremental_when_prefix_matches() {
+        let history = toks(&[1, 2, 3, 9, 9]); // 3 fed, 2 sampled-not-fed
+        let rendered = toks(&[1, 2, 3, 9, 9, 4, 5]);
+        assert_eq!(feed_plan(3, &history, &rendered), (3, false));
+    }
+
+    #[test]
+    fn feed_plan_rebuild_on_mismatch_or_short_render() {
+        let history = toks(&[1, 2, 3, 9]);
+        let mismatched = toks(&[1, 2, 7, 4, 5, 6]);
+        assert_eq!(feed_plan(3, &history, &mismatched), (0, true));
+        let shorter = toks(&[1, 2, 3]);
+        assert_eq!(feed_plan(3, &history, &shorter), (0, true));
+        assert_eq!(feed_plan(0, &history, &shorter), (0, false));
+    }
+
+    #[test]
+    fn common_prefix_len_basics() {
+        assert_eq!(common_prefix_len(&toks(&[1, 2, 3]), &toks(&[1, 2, 4])), 2);
+        assert_eq!(common_prefix_len(&[], &toks(&[1])), 0);
+        assert_eq!(common_prefix_len(&toks(&[1]), &[]), 0);
+    }
+
+    #[test]
+    fn stop_helpers() {
+        let stops = vec!["<|im_end|>".to_string(), "STOP".to_string()];
+        assert_eq!(find_stop("hello STOP world", &stops), Some(6));
+        assert_eq!(find_stop("hello", &stops), None);
+        assert_eq!(find_stop("x<|im_end|>", &stops), Some(1));
+        // Longest suffix that is a proper prefix of a stop string.
+        assert_eq!(stop_holdback_len("hello <|im", &stops), 4);
+        assert_eq!(stop_holdback_len("hello ST", &stops), 2);
+        assert_eq!(stop_holdback_len("hello", &stops), 0);
+        // A full stop string is handled by find_stop, not holdback.
+        assert_eq!(stop_holdback_len("hello STOP", &stops), 0);
+        assert_eq!(stop_holdback_len("hello", &[]), 0);
+    }
+
+    #[test]
+    fn take_completed_utf8_splits_multibyte() {
+        let mut pending: Vec<u8> = Vec::new();
+        // 'é' = 0xC3 0xA9, fed one byte at a time.
+        pending.extend_from_slice("h".as_bytes());
+        assert_eq!(take_completed_utf8(&mut pending), "h");
+        pending.push(0xC3);
+        assert_eq!(take_completed_utf8(&mut pending), "");
+        pending.push(0xA9);
+        assert_eq!(take_completed_utf8(&mut pending), "é");
+        // Invalid byte is replaced, not held forever.
+        pending.push(0xFF);
+        assert_eq!(take_completed_utf8(&mut pending), "\u{FFFD}");
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn validate_sampler_accepts_default_and_rejects_bad() {
+        assert!(validate_sampler(&SamplerParams::default()).is_ok());
+        let mut sp = SamplerParams::default();
+        sp.max_tokens = 0;
+        assert!(validate_sampler(&sp).is_err());
+        sp.max_tokens = 16;
+        sp.top_p = 0.0;
+        assert!(validate_sampler(&sp).is_err());
+        sp.top_p = 0.95;
+        sp.stop_seqs = vec![String::new()];
+        assert!(validate_sampler(&sp).is_err());
+    }
+
+    #[test]
+    #[ignore = "needs a GGUF model via RPCHAT_TEST_MODEL"]
+    fn model_generate_stream_smoke() {
+        let Ok(path) = std::env::var("RPCHAT_TEST_MODEL") else {
+            return;
+        };
+        let engine = Engine::load(Path::new(&path), 2048, Some(4), 0).expect("load model");
+        let msgs = vec![
+            ChatMsg::system("You are helpful."),
+            ChatMsg::user("Say hello."),
+        ];
+        let mut sp = SamplerParams::default();
+        sp.temperature = 0.0;
+        sp.max_tokens = 16;
+        let mut collected = String::new();
+        let stats = engine
+            .generate_stream_msgs(&msgs, &sp, |piece| collected.push_str(piece))
+            .expect("generate");
+        assert!(stats.gen_tokens > 0, "expected at least one generated token");
+        assert!(!collected.is_empty(), "expected streamed text");
+    }
 }
