@@ -50,6 +50,8 @@
 //!   context per call, so the whole prompt is prefilled every time), but it
 //!   takes the same generation gate as chat and a client disconnect sets
 //!   the cooperative cancel flag like the SSE path.
+//! - `POST /api/shutdown` -> `{ok:true}`: exits the server process shortly
+//!   after the response flushes (launcher stop button / app shutdown).
 //! - Static frontend via `tower_http::ServeDir` (index.html at `/`).
 //!
 //! Persistence: `--data-dir DIR` (default `./app-data` relative to cwd).
@@ -2121,6 +2123,18 @@ async fn generate(
 
 // ---------------------------------------------------------------- main
 
+/// `POST /api/shutdown` -> `{ok:true}` then exits the process shortly after
+/// the response flushes. Backs the launcher's stop button and the app's own
+/// shutdown control; the loopback host guard applies like every route.
+async fn shutdown() -> Json<serde_json::Value> {
+    #[cfg(not(test))]
+    tokio::spawn(async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        std::process::exit(0);
+    });
+    Json(serde_json::json!({"ok": true}))
+}
+
 /// Build the HTTP router: the API routes plus the static frontend
 /// fallback. Extracted so tests can drive it with `tower::ServiceExt::
 /// oneshot` (no socket needed).
@@ -2142,6 +2156,7 @@ fn build_router(state: AppState, frontend_dir: PathBuf) -> Router {
         .route("/api/chat/truncate", post(truncate_chat))
         .route("/api/reset", post(reset_session))
         .route("/api/generate", post(generate))
+        .route("/api/shutdown", post(shutdown))
         .fallback_service(ServeDir::new(frontend_dir).append_index_html_on_directories(true));
     let app = if state.allow_remote {
         app
@@ -2919,6 +2934,17 @@ mod tests {
         assert_eq!(v["ready"], false);
         assert_eq!(v["backend"], "cpu");
         assert_eq!(v["model_path"], "test-model");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn http_shutdown_acknowledges_without_exiting_tests() {
+        let (app, dir) = test_router("shutdown");
+        let (status, v) = send(&app, "POST", "/api/shutdown", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["ok"], true);
+        let (status, _) = send(&app, "GET", "/api/shutdown", None).await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
         let _ = std::fs::remove_dir_all(dir);
     }
 

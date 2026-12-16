@@ -1868,3 +1868,59 @@ document.querySelectorAll(".composer-shortcuts .chip").forEach((chip) => {
     messageInput.selectionStart = messageInput.selectionEnd = start + text.length;
   });
 });
+
+// ------------------------------------------------------------ data management
+
+function dataNote(text) {
+  const note = $("dataNote");
+  note.hidden = false;
+  note.textContent = text;
+}
+
+$("clearChatsBtn").addEventListener("click", async () => {
+  if (!confirm("Delete ALL chats? This cannot be undone.")) return;
+  try {
+    const res = await fetch("/api/sessions");
+    const data = await res.json();
+    for (const s of data.sessions || []) {
+      await fetch("/api/session/" + encodeURIComponent(s.id), { method: "DELETE" });
+    }
+    dataNote("All chats deleted.");
+    refreshSessions();
+  } catch (_) {
+    dataNote("Could not clear chats.");
+  }
+});
+
+$("clearCharactersBtn").addEventListener("click", async () => {
+  if (!confirm("Delete ALL saved characters? This cannot be undone.")) return;
+  try {
+    const res = await fetch("/api/characters");
+    const data = await res.json();
+    for (const c of data.characters || []) {
+      await fetch("/api/characters/" + encodeURIComponent(c.id), { method: "DELETE" });
+    }
+    dataNote("All characters deleted. Reloading…");
+    setTimeout(() => location.reload(), 600);
+  } catch (_) {
+    dataNote("Could not clear characters.");
+  }
+});
+
+$("clearLocalBtn").addEventListener("click", () => {
+  if (!confirm("Clear this browser's local data (presets, world info, theme, you profile)?")) return;
+  Object.keys(localStorage)
+    .filter((k) => k.startsWith("rpchat."))
+    .forEach((k) => localStorage.removeItem(k));
+  dataNote("Local data cleared. Reloading…");
+  setTimeout(() => location.reload(), 600);
+});
+
+$("shutdownBtn").addEventListener("click", async () => {
+  if (!confirm("Shut down the app server?")) return;
+  try {
+    await fetch("/api/shutdown", { method: "POST" });
+  } catch (_) {}
+  document.body.innerHTML =
+    '<div style="display:flex;align-items:center;justify-content:center;height:100vh;font-family:system-ui;color:#b8b5ad;background:#131316">The app has shut down. You can close this tab.</div>';
+});

@@ -181,6 +181,7 @@
     <button id="tabWorldInfo" type="button" role="tab" aria-selected="false" aria-controls="worldInfoPanel">World info</button>
     <button id="tabDisplay" type="button" role="tab" aria-selected="false" aria-controls="displayPanel">Display</button>
     <button id="tabPresets" type="button" role="tab" aria-selected="false" aria-controls="presetPanel">Presets</button>
+    <button id="tabData" type="button" role="tab" aria-selected="false" aria-controls="dataPanel">Data</button>
   </div>
   <div class="settings-body">
     <section id="samplerPanel" class="tab-panel" role="tabpanel" aria-labelledby="tabSampler" tabindex="0">
@@ -411,6 +412,20 @@
         </div>
         <ul id="presetList" class="preset-list"></ul>
         <p id="presetNote" class="hint">No saved presets yet</p>
+      </div>
+    </section>
+
+    <section id="dataPanel" class="tab-panel" role="tabpanel" aria-labelledby="tabData" tabindex="0" hidden>
+      <div class="settings-section">
+        <p class="field-label">Chats and characters (saved by the server)</p>
+        <button id="clearChatsBtn" type="button" class="btn btn-secondary btn-small btn-block">Clear all chats</button>
+        <button id="clearCharactersBtn" type="button" class="btn btn-secondary btn-small btn-block">Clear all characters</button>
+        <p class="field-label">This browser</p>
+        <button id="clearLocalBtn" type="button" class="btn btn-secondary btn-small btn-block">Clear local data (presets, world info, theme, you profile)</button>
+        <p class="field-label">App</p>
+        <button id="shutdownBtn" type="button" class="btn btn-secondary btn-small btn-block">Shut down app</button>
+        <p id="dataNote" class="hint" hidden></p>
+        <p class="hint">Nothing is deleted automatically: chats, characters and settings persist until you clear them here.</p>
       </div>
     </section>
   </div>
