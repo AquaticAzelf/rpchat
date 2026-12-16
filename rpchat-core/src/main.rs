@@ -22,7 +22,7 @@ use std::time::Instant;
 
 use rpchat_core::{Engine, SamplerParams};
 
-const USAGE: &str = "usage: rpchat-test --model PATH (--prompt TEXT | --chat) \
+const USAGE: &str = "usage: rpchat-test --model PATH (--prompt TEXT | --prompt-file PATH | --chat) \
 [--system TEXT] [--max-tokens N] [--ctx N] [--threads N] [--gpu-layers N] \
 [--temp F] [--top-p F] [--min-p F] [--seed N] [--stop TEXT ...]";
 
@@ -64,6 +64,12 @@ fn parse_args() -> Result<Args, String> {
         match arg.as_str() {
             "--model" => model = Some(PathBuf::from(take_value("--model")?)),
             "--prompt" => prompt = Some(take_value("--prompt")?),
+            "--prompt-file" => {
+                let path = take_value("--prompt-file")?;
+                let body = std::fs::read_to_string(&path)
+                    .map_err(|e| format!("read --prompt-file {path}: {e}"))?;
+                prompt = Some(body.trim_end_matches(['\r', '\n']).to_string());
+            }
             "--chat" => chat = true,
             "--system" => system = Some(take_value("--system")?),
             "--max-tokens" => {
@@ -120,6 +126,11 @@ fn parse_args() -> Result<Args, String> {
                     match name {
                         "--model" => model = Some(PathBuf::from(value)),
                         "--prompt" => prompt = Some(value.to_string()),
+                        "--prompt-file" => {
+                            let body = std::fs::read_to_string(value)
+                                .map_err(|e| format!("read --prompt-file {value}: {e}"))?;
+                            prompt = Some(body.trim_end_matches(['\r', '\n']).to_string());
+                        }
                         "--chat" => chat = parse_bool(value, "--chat")?,
                         "--system" => system = Some(value.to_string()),
                         "--max-tokens" => {
@@ -176,7 +187,7 @@ fn parse_args() -> Result<Args, String> {
 
     let model = model.ok_or_else(|| format!("missing --model\n{USAGE}"))?;
     if !chat && prompt.is_none() {
-        return Err(format!("missing --prompt (or use --chat)\n{USAGE}"));
+        return Err(format!("missing --prompt/--prompt-file (or use --chat)\n{USAGE}"));
     }
     if ctx == 0 {
         return Err("--ctx must be > 0".to_string());

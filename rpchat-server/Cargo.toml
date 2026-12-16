@@ -3,6 +3,12 @@ name = "rpchat-server"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+# Opt-in Vulkan build (E1): passthrough to rpchat-core/vulkan. Default
+# (no features) stays the CPU build; combine with --gpu-layers N at
+# runtime to actually offload layers (see /api/health backend fields).
+vulkan = ["rpchat-core/vulkan"]
+
 [dependencies]
 rpchat-core = { path = "../rpchat-core" }
 axum = "0.8"

@@ -1,9 +1,10 @@
 //! rpchat-server: axum HTTP server for rpchat-core (phase 3b + app features).
 //!
 //! Endpoints:
-//! - `GET /api/health` -> `{ok, model_path, ctx, backend, gpu_layers}`
-//!   (`backend` is `"vulkan"` when `gpu_layers > 0` — the only GPU
-//!   backend this app targets — else `"cpu"`; indicative only).
+//! - `GET /api/health` -> `{ok, model_path, ctx, backend, gpu_layers,
+//!   compiled_backend}` (`backend` is `"vulkan"` only when this binary was
+//!   compiled with the `vulkan` feature AND `gpu_layers > 0` at runtime;
+//!   `compiled_backend` reports the compile-time choice alone).
 //! - `GET /api/characters` -> `{characters:[{id,name,persona,setting,first_message}]}`
 //! - `POST /api/characters` `{character:{id?,name,persona,setting,first_message}}`
 //!   -> `{character}` (upsert; id assigned from a name slug when absent)
@@ -139,6 +140,9 @@ struct Config {
     ctx: u32,
     /// 0 = pass `None` through to the core (llama.cpp default threads).
     threads: u32,
+    /// Layers to offload to GPU (E1). 0 = CPU only / core default.
+    /// Only has an effect in a `--features vulkan` build.
+    gpu_layers: u32,
     frontend: Option<PathBuf>,
     data_dir: PathBuf,
     help: bool,
@@ -152,6 +156,7 @@ impl Default for Config {
             host: "127.0.0.1".to_string(),
             ctx: 16384,
             threads: 0,
+            gpu_layers: 0,
             frontend: None,
             data_dir: PathBuf::from("app-data"),
             help: false,
@@ -160,8 +165,9 @@ impl Default for Config {
 }
 
 fn usage() -> &'static str {
-    "usage: rpchat-server --model PATH [--port N] [--host ADDR] [--ctx N] [--threads N] [--frontend DIR] [--data-dir DIR]\n\
-     \x20 defaults: --port 8787 --host 127.0.0.1 --ctx 16384 --threads 0 (core default) --data-dir ./app-data\n\
+    "usage: rpchat-server --model PATH [--port N] [--host ADDR] [--ctx N] [--threads N] [--gpu-layers N] [--frontend DIR] [--data-dir DIR]\n\
+     \x20 defaults: --port 8787 --host 127.0.0.1 --ctx 16384 --threads 0 (core default) --gpu-layers 0 (CPU) --data-dir ./app-data\n\
+     \x20 --gpu-layers only offloads in a --features vulkan build (see /api/health)\n\
      \x20 --frontend defaults to a cwd/exe-relative search for app/frontend (see source docs)"
 }
 
@@ -213,6 +219,12 @@ fn parse_args(args: &[String]) -> Result<Config, String> {
                 cfg.threads = v
                     .parse()
                     .map_err(|_| format!("invalid --threads value: {v}"))?;
+            }
+            "--gpu-layers" => {
+                let v = take(&inline_val, flag, args, &mut i)?;
+                cfg.gpu_layers = v
+                    .parse()
+                    .map_err(|_| format!("invalid --gpu-layers value: {v}"))?;
             }
             other => return Err(format!("unknown argument: {other}")),
         }
@@ -1055,10 +1067,13 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
         "ctx": state.engine.config().n_ctx,
         // Alias the current frontend reads (it does not look at `ctx`).
         "context_length": state.engine.config().n_ctx,
-        // GPU offload is the vulkan path in this app; without layers the
-        // compiled backend is CPU. Indicative only (see module docs).
-        "backend": if gpu_layers > 0 { "vulkan" } else { "cpu" },
+        // Effective backend: Vulkan only when compiled in AND layers were
+        // requested at runtime; a CPU build with --gpu-layers still runs CPU.
+        "backend": if cfg!(feature = "vulkan") && gpu_layers > 0 { "vulkan" } else { "cpu" },
         "gpu_layers": gpu_layers,
+        // Additive (E1): what this binary was compiled with, independent
+        // of the runtime --gpu-layers choice above.
+        "compiled_backend": if cfg!(feature = "vulkan") { "vulkan" } else { "cpu" },
     }))
 }
 
@@ -1433,7 +1448,7 @@ async fn main() {
     } else {
         Some(cfg.threads as i32)
     };
-    let engine = match Engine::load(&model_path, cfg.ctx, threads, 0) {
+    let engine = match Engine::load(&model_path, cfg.ctx, threads, cfg.gpu_layers) {
         Ok(e) => e,
         Err(e) => {
             eprintln!("error: load model {}: {e}", model_path.display());
@@ -1518,6 +1533,7 @@ mod tests {
         assert_eq!(cfg.host, "127.0.0.1");
         assert_eq!(cfg.ctx, 16384);
         assert_eq!(cfg.threads, 0);
+        assert_eq!(cfg.gpu_layers, 0);
         assert_eq!(cfg.data_dir, PathBuf::from("app-data"));
         assert!(!cfg.help);
     }
@@ -1528,12 +1544,14 @@ mod tests {
             "--model=m.gguf".into(),
             "--port=9000".into(),
             "--ctx=4096".into(),
+            "--gpu-layers=28".into(),
             "--data-dir=data".into(),
         ])
         .unwrap();
         assert_eq!(cfg.model, Some(PathBuf::from("m.gguf")));
         assert_eq!(cfg.port, 9000);
         assert_eq!(cfg.ctx, 4096);
+        assert_eq!(cfg.gpu_layers, 28);
         assert_eq!(cfg.data_dir, PathBuf::from("data"));
         assert!(parse_args(&["--help".into()]).unwrap().help);
     }

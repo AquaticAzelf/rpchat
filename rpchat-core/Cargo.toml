@@ -22,3 +22,10 @@ llama-cpp-2 = { version = "0.1.161", default-features = false, features = ["stat
 # default-features=false adds nothing here (features are unified across the
 # graph; llama-cpp-2's dependency edge already enables sys defaults).
 llama-cpp-sys-2 = { version = "0.1.161", default-features = false }
+
+[features]
+# Vulkan/GPU build (E1): opt-in only, default stays CPU static-stdcxx.
+# Requires VULKAN_SDK (portable extract wired by scripts/env.ps1) so the
+# sys crate CMake finds headers/lib/glslc; see build.rs for the
+# ggml-vulkan link fix that comes with it.
+vulkan = ["llama-cpp-2/vulkan", "llama-cpp-sys-2/vulkan"]

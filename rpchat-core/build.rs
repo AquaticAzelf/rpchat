@@ -29,20 +29,34 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 fn main() {
+    // `vulkan` feature (E1): the sys cmake install also produces
+    // ggml-vulkan.a (no `lib` prefix on MinGW, same as the others), which
+    // needs the same lib-prefixed copy + explicit static link or the
+    // final link fails with undefined ggml_vulkan_* symbols. Cargo sets
+    // CARGO_FEATURE_VULKAN for this crate's build script when enabled.
+    let vulkan = std::env::var_os("CARGO_FEATURE_VULKAN").is_some();
+    let mut archives: Vec<&str> = vec!["ggml.a", "ggml-base.a", "ggml-cpu.a"];
+    if vulkan {
+        archives.push("ggml-vulkan.a");
+    }
     let lib_dirs = candidate_lib_dirs();
     for lib_dir in &lib_dirs {
-        wait_for_archives(lib_dir);
+        wait_for_archives(lib_dir, vulkan);
     }
     let mut found_ggml = false;
+    let mut found_vulkan = false;
     let mut found_httplib = false;
     for lib_dir in &lib_dirs {
         if !lib_dir.join("ggml.a").is_file() {
             continue;
         }
-        for archive in ["ggml.a", "ggml-base.a", "ggml-cpu.a"] {
+        for archive in &archives {
             copy_lib_prefixed(lib_dir, archive);
         }
         found_ggml = true;
+        if vulkan {
+            found_vulkan = lib_dir.join("libggml-vulkan.a").is_file();
+        }
         if copy_httplib(lib_dir) {
             found_httplib = true;
         }
@@ -52,9 +66,20 @@ fn main() {
         println!("cargo:warning=rpchat-core build.rs: ggml.a not found in {lib_dirs:?}; \
                   final link will likely fail with undefined ggml symbols");
     }
+    if vulkan && !found_vulkan {
+        println!("cargo:warning=rpchat-core build.rs: vulkan feature on but \
+                  libggml-vulkan.a not found in {lib_dirs:?}; final link will \
+                  likely fail with undefined ggml_vulkan symbols (check \
+                  VULKAN_SDK / portable SDK extract via scripts/env.ps1)");
+    }
     if found_ggml {
         // Dependents before dependencies for traditional static linking.
-        for lib in ["ggml", "ggml-cpu", "ggml-base"] {
+        let libs: &[&str] = if found_vulkan {
+            &["ggml-vulkan", "ggml", "ggml-cpu", "ggml-base"]
+        } else {
+            &["ggml", "ggml-cpu", "ggml-base"]
+        };
+        for lib in libs {
             println!("cargo:rustc-link-lib=static={lib}");
         }
     }
@@ -125,10 +150,15 @@ fn candidate_lib_dirs() -> Vec<PathBuf> {
 }
 
 /// On a clean build the sys cmake install may still be running when this
-/// script starts; wait (bounded) for ggml.a to appear.
-fn wait_for_archives(lib_dir: &Path) {
+/// script starts; wait (bounded) for ggml.a (and ggml-vulkan.a when the
+/// vulkan feature is on) to appear.
+fn wait_for_archives(lib_dir: &Path, vulkan: bool) {
     let deadline = Instant::now() + Duration::from_secs(300);
-    while !lib_dir.join("ggml.a").is_file() && Instant::now() < deadline {
+    let ready = |lib_dir: &Path| {
+        lib_dir.join("ggml.a").is_file()
+            && (!vulkan || lib_dir.join("ggml-vulkan.a").is_file())
+    };
+    while !ready(lib_dir) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(250));
     }
 }
