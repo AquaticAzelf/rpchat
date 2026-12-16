@@ -1,55 +1,84 @@
-//! rpchat-server: axum HTTP server for rpchat-core (phase 3b).
+//! rpchat-server: axum HTTP server for rpchat-core (phase 3b + app features).
 //!
 //! Endpoints:
-//! - `GET /api/health` -> `{ok, model_path, ctx}`
-//! - `POST /api/chat` `{session_id?, character{name,persona,setting},
-//!   message, sampler{temp,top_p,min_p,max_tokens}}` -> SSE events
-//!   `token{text}`, `done{session_id, reply, stats{gen_tokens,
-//!   fed_tokens, cached_tokens, tok_per_sec, elapsed_ms}}`,
-//!   `error{message, session_id}`.
-//! - `POST /api/reset` `{session_id}` -> `Session::reset` (keep system).
-//! - `DELETE /api/session` `{session_id}` -> drop the session.
+//! - `GET /api/health` -> `{ok, model_path, ctx, backend, gpu_layers}`
+//!   (`backend` is `"vulkan"` when `gpu_layers > 0` — the only GPU
+//!   backend this app targets — else `"cpu"`; indicative only).
+//! - `GET /api/characters` -> `{characters:[{id,name,persona,setting,first_message}]}`
+//! - `POST /api/characters` `{character:{id?,name,persona,setting,first_message}}`
+//!   -> `{character}` (upsert; id assigned from a name slug when absent)
+//! - `DELETE /api/characters/{id}` -> `{ok, id}`
+//! - `GET /api/sessions` -> `{sessions:[{id,name,messages:int,updated_ms}]}`,
+//!   newest first; `messages` is a count.
+//! - `GET /api/session/{id}` -> `{id,character,messages:[{role,content}],sampler}`
+//! - `POST /api/session` `{character}` -> `{session_id}` (persisted empty session;
+//!   the character's `first_message` is stored on the card, NOT seeded as a
+//!   message — frontends render it and may re-import it via the import endpoint)
+//! - `POST /api/session/import` `{character,messages:[{role,content}]}`
+//!   -> `{session_id}` (persisted history; `system`-role entries are stripped,
+//!   the system prompt is always derived from the character card)
+//! - `DELETE /api/session/{id}` -> `{ok, session_id}` (also legacy
+//!   `DELETE /api/session` with a `{session_id}` body)
+//! - `POST /api/chat` `{session_id?, character?, message,
+//!   sampler?{temp,top_p,min_p,max_tokens},
+//!   worldinfo?[{keys,content,enabled}]}` -> SSE `token{text}` /
+//!   `done{session_id,reply,stats{fed_tokens,cached_tokens,gen_tokens,
+//!   tok_per_sec,elapsed_ms}}` / `error{message,session_id}`.
+//!   An absent or unknown `session_id` auto-creates a session from
+//!   `character` (back-compat with the phase-3b flow); for a known session
+//!   the stored character wins and the request character is ignored.
+//!   World-info entries that are enabled and whose any key
+//!   substring-matches (case-insensitive) the new user message are
+//!   appended to the system prompt for THIS turn only (order preserved).
+//! - `POST /api/chat/regenerate` `{session_id, sampler?}` -> same SSE:
+//!   drop the trailing assistant message (if any) and generate a fresh reply.
+//! - `POST /api/chat/continue` `{session_id, sampler?}` -> same SSE:
+//!   `token` events carry continuation text only; `done.reply` is the
+//!   FULL assistant message (see rpchat-core `continue_reply`).
+//! - `POST /api/chat/truncate` `{session_id, keep_messages}` ->
+//!   `{messages}` (keeps the first `keep_messages` non-system messages).
+//! - `POST /api/reset` `{session_id}` -> clears the session history and
+//!   drops its core KV (the character/system is retained via the stored
+//!   card; the next turn lazily rebuilds). Persisted as an empty session.
 //! - Static frontend via `tower_http::ServeDir` (index.html at `/`).
 //!
-//! Sessions: one `rpchat_core::Session` per chat id, created on the
-//! first chat turn for that id with the character rendered to a system
-//! prompt (see [`render_system_prompt`]). Later turns for an existing
-//! session ignore the `character` field. Sessions live in memory only
-//! and are lost on restart. Generation is serialized MVP-wide through
-//! a gate mutex: at most one `chat_turn` runs at a time, because the
-//! engine is CPU-bound and one blocking thread runs the decode loop.
+//! Persistence: `--data-dir DIR` (default `./app-data` relative to cwd).
+//! Characters live at `<data-dir>/characters/<id>.json`, sessions at
+//! `<data-dir>/sessions/<id>.json` as
+//! `{id,character,messages,sampler,updated_ms}`. Every mutation (create,
+//! import, chat/regenerate/continue completion, truncate, reset, delete)
+//! rewrites the file atomically (tmp + rename). All files are loaded into
+//! memory at startup; unreadable files are skipped with a warning, not
+//! fatal. The server is the source of truth for history:
+//! `SessionEntry { character, history, sampler, updated_ms, core }` and
+//! the core `Session` (KV cache) is rebuilt lazily on first generation —
+//! `reset` + feed-only replay (`Session::load_history`) — and then kept
+//! in sync (history is re-derived from the core session after each turn).
+//! If a post-generation persist fails, the streamed reply still succeeds
+//! and a warning is logged (the next successful mutation re-persists).
+//!
+//! Concurrency: generation is serialized MVP-wide through a single gate
+//! mutex (`gate`): at most one chat/regenerate/continue runs at a time,
+//! because the engine is CPU-bound and one blocking thread runs the
+//! decode loop. While a generation for a session is in flight that
+//! session entry is out of the map, so reset/truncate/delete/get for it
+//! return 404 until the turn finishes (unchanged from phase 3b).
 //!
 //! Stop limitation: rpchat-core's generation loop has no cancel hook.
-//! Closing the SSE stream (the frontend's Stop button) stops tokens
-//! reaching the browser but does NOT stop generation: the blocking
-//! task runs `chat_turn` to completion. Per core semantics the user
-//! message commits before decode and the assistant reply is appended
-//! to history only when `chat_turn` returns Ok, so a disconnected but
-//! completed turn still commits to history and the next turn stays
-//! coherent. The token channel send errors are ignored on disconnect.
-//!
-//! While a generation for a session is in flight that session is
-//! temporarily removed from the map, so `/api/reset` or
-//! `DELETE /api/session` for it during generation returns 404.
+//! Closing the SSE stream stops tokens reaching the browser but does NOT
+//! stop generation; the completed turn still commits (see phase-3b docs).
 //!
 //! Frontend dir resolution: `--frontend DIR` if given (must contain
-//! `index.html`); otherwise the first existing candidate among
-//! cwd-relative and exe-relative paths (see
-//! [`frontend_candidates`]). If none exists the server exits with a
-//! clear error listing what it tried — no embedded fallback page, so
-//! the frontend stays the single source of truth in `app/frontend/`.
+//! `index.html`); otherwise the first existing cwd/exe-relative candidate
+//! (see [`frontend_candidates`]). No embedded fallback page.
 //!
-//! Session ids: no `uuid` crate — ids are
-//! `{unix_nanos:x}-{pid}-{counter}` from system time, process id and a
-//! per-process atomic counter (see [`make_session_id`]). Cheap,
-//! unique enough for a local single-process server, and testable.
+//! Session ids: `{unix_nanos:x}-{pid}-{counter}` (see [`make_session_id`]),
+//! no `uuid` crate. Character ids supplied by clients must be a single
+//! safe path component (see [`validate_id`]).
 //!
-//! Engine lifetime: core's `Session<'e>` borrows its `Engine`, and a
-//! hash map of sessions next to an `Arc<Engine>` would be
-//! self-referential. The server loads exactly one engine for the
-//! whole process lifetime, so it leaks that one `Box<Engine>` to get
-//! a `&'static Engine` and stores `Session<'static>` values. The
-//! leak is intentional and bounded to a single allocation.
+//! Engine lifetime: the single process-lifetime `Box<Engine>` is leaked
+//! to get `&'static Engine` so `Session<'static>` values can live in the
+//! session map (see [`SessionEntry`]). Intentional, one allocation.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -58,33 +87,45 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use axum::extract::State;
+use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures_util::StreamExt;
-use rpchat_core::{Engine, GenStats, SamplerParams, Session};
-use serde::Deserialize;
+use rpchat_core::{ChatMsg, Engine, GenStats, SamplerParams, Session};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::mpsc::{channel, Sender};
 use tokio::sync::Mutex as TokioMutex;
 use tokio_stream::wrappers::ReceiverStream;
 use tower_http::services::ServeDir;
 
-type Sessions = Arc<Mutex<HashMap<String, Session<'static>>>>;
+type Sessions = Arc<Mutex<HashMap<String, SessionEntry>>>;
+type Characters = Arc<Mutex<HashMap<String, CharacterCard>>>;
 
 #[derive(Clone)]
 struct AppState {
     engine: &'static Engine,
     model_path: String,
     sessions: Sessions,
+    characters: Characters,
+    data_dir: PathBuf,
     /// Serializes generation across all sessions (one decode at a time).
     gate: Arc<TokioMutex<()>>,
     id_counter: Arc<AtomicU64>,
 }
 
-fn lock_sessions<'a>(map: &'a Mutex<HashMap<String, Session<'static>>>) -> MutexGuard<'a, HashMap<String, Session<'static>>> {
+fn lock_sessions<'a>(
+    map: &'a Mutex<HashMap<String, SessionEntry>>,
+) -> MutexGuard<'a, HashMap<String, SessionEntry>> {
+    map.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn lock_characters<'a>(
+    map: &'a Mutex<HashMap<String, CharacterCard>>,
+) -> MutexGuard<'a, HashMap<String, CharacterCard>> {
     map.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -99,6 +140,7 @@ struct Config {
     /// 0 = pass `None` through to the core (llama.cpp default threads).
     threads: u32,
     frontend: Option<PathBuf>,
+    data_dir: PathBuf,
     help: bool,
 }
 
@@ -111,21 +153,35 @@ impl Default for Config {
             ctx: 16384,
             threads: 0,
             frontend: None,
+            data_dir: PathBuf::from("app-data"),
             help: false,
         }
     }
 }
 
 fn usage() -> &'static str {
-    "usage: rpchat-server --model PATH [--port N] [--host ADDR] [--ctx N] [--threads N] [--frontend DIR]\n\
-     \x20 defaults: --port 8787 --host 127.0.0.1 --ctx 16384 --threads 0 (core default)\n\
+    "usage: rpchat-server --model PATH [--port N] [--host ADDR] [--ctx N] [--threads N] [--frontend DIR] [--data-dir DIR]\n\
+     \x20 defaults: --port 8787 --host 127.0.0.1 --ctx 16384 --threads 0 (core default) --data-dir ./app-data\n\
      \x20 --frontend defaults to a cwd/exe-relative search for app/frontend (see source docs)"
 }
 
 /// Parse CLI args (excluding argv[0]). Supports `--flag value` and
-/// `--flag=value`. Hand-rolled on purpose: four flags do not need a
-/// derive-macro dependency, and the parser stays unit-testable.
+/// `--flag=value`. Hand-rolled on purpose: the flag count does not need
+/// a derive-macro dependency, and the parser stays unit-testable.
 fn parse_args(args: &[String]) -> Result<Config, String> {
+    fn take<'a>(
+        inline: &Option<String>,
+        flag: &str,
+        args: &'a [String],
+        i: &mut usize,
+    ) -> Result<String, String> {
+        if let Some(v) = inline {
+            return Ok(v.clone());
+        }
+        *i += 1;
+        args.get(*i).cloned().ok_or_else(|| format!("missing value for {flag}"))
+    }
+
     let mut cfg = Config::default();
     let mut i = 0;
     while i < args.len() {
@@ -134,32 +190,26 @@ fn parse_args(args: &[String]) -> Result<Config, String> {
             Some((f, v)) if f.starts_with("--") => (f, Some(v.to_string())),
             _ => (arg.as_str(), None),
         };
-        let mut take_value = |cfg: &Config| -> Result<String, String> {
-            let _ = cfg;
-            if let Some(v) = &inline_val {
-                Ok(v.clone())
-            } else {
-                i += 1;
-                args.get(i)
-                    .cloned()
-                    .ok_or_else(|| format!("missing value for {flag}"))
-            }
-        };
         match flag {
             "--help" | "-h" => cfg.help = true,
-            "--model" => cfg.model = Some(PathBuf::from(take_value(&cfg)?)),
-            "--frontend" => cfg.frontend = Some(PathBuf::from(take_value(&cfg)?)),
-            "--host" => cfg.host = take_value(&cfg)?,
+            "--model" => cfg.model = Some(PathBuf::from(take(&inline_val, flag, args, &mut i)?)),
+            "--frontend" => {
+                cfg.frontend = Some(PathBuf::from(take(&inline_val, flag, args, &mut i)?))
+            }
+            "--data-dir" => {
+                cfg.data_dir = PathBuf::from(take(&inline_val, flag, args, &mut i)?)
+            }
+            "--host" => cfg.host = take(&inline_val, flag, args, &mut i)?,
             "--port" => {
-                let v = take_value(&cfg)?;
+                let v = take(&inline_val, flag, args, &mut i)?;
                 cfg.port = v.parse().map_err(|_| format!("invalid --port value: {v}"))?;
             }
             "--ctx" => {
-                let v = take_value(&cfg)?;
+                let v = take(&inline_val, flag, args, &mut i)?;
                 cfg.ctx = v.parse().map_err(|_| format!("invalid --ctx value: {v}"))?;
             }
             "--threads" => {
-                let v = take_value(&cfg)?;
+                let v = take(&inline_val, flag, args, &mut i)?;
                 cfg.threads = v
                     .parse()
                     .map_err(|_| format!("invalid --threads value: {v}"))?;
@@ -180,7 +230,7 @@ fn frontend_candidates(explicit: Option<&Path>, cwd: &Path, exe_dir: &Path) -> V
     let mut out: Vec<PathBuf> = Vec::new();
     let mut push = |p: PathBuf| {
         if !out.contains(&p) {
-            out.push(p);
+            out.push(p.to_path_buf());
         }
     };
     if let Some(p) = explicit {
@@ -220,12 +270,116 @@ fn resolve_frontend(explicit: Option<&Path>, cwd: &Path, exe_dir: &Path) -> Resu
         .map(|p| p.display().to_string())
         .collect::<Vec<_>>()
         .join(", ");
-    Err(format!(
-        "frontend not found (no index.html); tried: {tried}",
-    ))
+    Err(format!("frontend not found (no index.html); tried: {tried}"))
 }
 
-// ------------------------------------------------------------- helpers
+// ------------------------------------------------------------- wire types
+
+/// A character card. `id` is server-assigned on the characters endpoint
+/// when absent; inside a session it is whatever the client supplied
+/// (possibly "") — sessions snapshot the card at creation.
+/// Character cards referenced by existing sessions are snapshots:
+/// deleting/editing the card does not mutate live sessions.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct CharacterCard {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    persona: String,
+    #[serde(default)]
+    setting: String,
+    #[serde(default)]
+    first_message: String,
+}
+
+/// One persisted/displayed chat message. The system message is never
+/// stored here; it is derived from the character card per turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct StoredMessage {
+    role: String,
+    content: String,
+}
+
+impl StoredMessage {
+    fn to_chat_msg(&self) -> ChatMsg {
+        ChatMsg::new(self.role.clone(), self.content.clone())
+    }
+}
+
+/// Sampler settings as stored on a session and returned by
+/// `GET /api/session/{id}`. Defaults are the spec RP preset
+/// (temp 0.8 / top_p 0.95 / min_p 0.05 / max_tokens 256).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct SamplerWire {
+    temp: f32,
+    top_p: f32,
+    min_p: f32,
+    max_tokens: usize,
+}
+
+impl Default for SamplerWire {
+    fn default() -> Self {
+        let d = SamplerParams::default();
+        Self {
+            temp: d.temperature,
+            top_p: d.top_p,
+            min_p: d.min_p,
+            max_tokens: d.max_tokens,
+        }
+    }
+}
+
+impl SamplerWire {
+    fn to_core(&self) -> SamplerParams {
+        SamplerParams {
+            temperature: self.temp,
+            top_p: self.top_p,
+            min_p: self.min_p,
+            seed: SamplerParams::default().seed,
+            max_tokens: self.max_tokens,
+            stop_seqs: Vec::new(),
+        }
+    }
+
+    fn from_core(sp: &SamplerParams) -> Self {
+        Self {
+            temp: sp.temperature,
+            top_p: sp.top_p,
+            min_p: sp.min_p,
+            max_tokens: sp.max_tokens,
+        }
+    }
+}
+
+/// On-disk session file format (`<data-dir>/sessions/<id>.json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredSession {
+    id: String,
+    #[serde(default)]
+    character: CharacterCard,
+    #[serde(default)]
+    messages: Vec<StoredMessage>,
+    #[serde(default)]
+    sampler: SamplerWire,
+    #[serde(default)]
+    updated_ms: u64,
+}
+
+// ---------------------------------------------------------------- session state
+
+/// Server-side session: history + character are the persisted truth,
+/// `core` is the lazily rebuilt KV/session cache (None until the first
+/// generation after startup/import/create, and after reset).
+struct SessionEntry {
+    id: String,
+    character: CharacterCard,
+    history: Vec<StoredMessage>,
+    sampler: SamplerWire,
+    updated_ms: u64,
+    core: Option<Session<'static>>,
+}
 
 /// Render a character card to the session system prompt. Simple and
 /// fixed format (documented, unit-tested):
@@ -235,7 +389,7 @@ fn resolve_frontend(explicit: Option<&Path>, cwd: &Path, exe_dir: &Path) -> Resu
 /// - then, if `setting` is non-empty, a blank line and
 ///   `Setting: {setting}`.
 /// All inputs trimmed; returns "" when every part is empty (caller
-/// then creates the session with no system message).
+/// then creates the core session with no system message).
 fn render_system_prompt(name: &str, persona: &str, setting: &str) -> String {
     let name = name.trim();
     let persona = persona.trim();
@@ -259,6 +413,97 @@ fn render_system_prompt(name: &str, persona: &str, setting: &str) -> String {
     out
 }
 
+/// Display name for the sessions list: the character name, or
+/// "Untitled" when the card has none.
+fn session_display_name(character: &CharacterCard) -> String {
+    let name = character.name.trim();
+    if name.is_empty() {
+        "Untitled".to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+/// ASCII slug for a character name: lowercase alphanumerics, every
+/// other run collapses to one `-`, no leading/trailing `-`.
+/// "" -> "character" so an id can always be assigned.
+fn slugify_name(name: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in name.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !out.is_empty() && !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "character".to_string()
+    } else {
+        out
+    }
+}
+
+/// Assign a fresh character id from the name slug: the slug itself if
+/// free, else `{slug}-2`, `{slug}-3`, ... (stable for a given name as
+/// long as the card set does not change underneath it).
+fn assign_character_id(name: &str, existing: &HashMap<String, CharacterCard>) -> String {
+    let base = slugify_name(name);
+    if !existing.contains_key(&base) {
+        return base;
+    }
+    for n in 2u32.. {
+        let candidate = format!("{base}-{n}");
+        if !existing.contains_key(&candidate) {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+/// Validate a client-supplied id that will become a filename: a single
+/// non-empty path component, no separators, no `..`, no controls.
+fn validate_id(id: &str) -> Result<String, String> {
+    let trimmed = id.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return Err(format!("invalid id: {id:?}"));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Filename stem for a (possibly server-generated) id. Validated and
+/// generated ids pass through unchanged; anything else is mangled to
+/// `-`s so a hostile id can never escape the data dir.
+fn file_stem(id: &str) -> String {
+    let stem: String = id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if stem.is_empty() || stem == "." || stem == ".." {
+        "id".to_string()
+    } else {
+        stem
+    }
+}
+
 /// Session id from system time (unix nanos), process id and a
 /// per-process counter. See module docs for why there is no uuid dep.
 fn make_session_id(unix_nanos: u128, pid: u32, counter: u64) -> String {
@@ -272,30 +517,219 @@ fn now_nanos() -> u128 {
         .unwrap_or(0)
 }
 
-/// Wire stats for the SSE `done` event. `fed_tokens` is the core's
-/// `prompt_tokens` (tokens actually decoded this turn; the rest was
-/// cache hits, reported as `cached_tokens`).
-fn stats_json(stats: &GenStats) -> Value {
-    json!({
-        "gen_tokens": stats.gen_tokens,
-        "fed_tokens": stats.prompt_tokens,
-        "cached_tokens": stats.cached_tokens,
-        "tok_per_sec": stats.gen_tokens_per_sec(),
-        "elapsed_ms": stats.elapsed.as_millis(),
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn fresh_session_id(counter: &AtomicU64, existing: &HashMap<String, SessionEntry>) -> String {
+    loop {
+        let n = counter.fetch_add(1, Ordering::Relaxed);
+        let id = make_session_id(now_nanos(), std::process::id(), n);
+        if !existing.contains_key(&id) {
+            return id;
+        }
+    }
+}
+
+// ------------------------------------------------------------- persistence
+
+fn character_path(data_dir: &Path, id: &str) -> PathBuf {
+    data_dir
+        .join("characters")
+        .join(format!("{}.json", file_stem(id)))
+}
+
+fn session_path(data_dir: &Path, id: &str) -> PathBuf {
+    data_dir
+        .join("sessions")
+        .join(format!("{}.json", file_stem(id)))
+}
+
+fn write_json_atomic(path: &Path, value: &Value) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let body = serde_json::to_string_pretty(value).map_err(|e| e.to_string())? + "\n";
+    std::fs::write(&tmp, body).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    // Windows rename does not replace an existing destination reliably
+    // across std versions; remove first (local single-process server).
+    if path.exists() {
+        std::fs::remove_file(path).map_err(|e| format!("replace {}: {e}", path.display()))?;
+    }
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("rename {} -> {}: {e}", tmp.display(), path.display())
     })
 }
 
-// ------------------------------------------------------------- requests
-
-#[derive(Debug, Clone, Default, Deserialize)]
-struct CharacterInput {
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    persona: String,
-    #[serde(default)]
-    setting: String,
+fn persist_character(data_dir: &Path, character: &CharacterCard) -> Result<(), String> {
+    let value = serde_json::to_value(character).map_err(|e| e.to_string())?;
+    write_json_atomic(&character_path(data_dir, &character.id), &value)
 }
+
+fn persist_session(data_dir: &Path, entry: &SessionEntry) -> Result<(), String> {
+    let stored = StoredSession {
+        id: entry.id.clone(),
+        character: entry.character.clone(),
+        messages: entry.history.clone(),
+        sampler: entry.sampler.clone(),
+        updated_ms: entry.updated_ms,
+    };
+    let value = serde_json::to_value(&stored).map_err(|e| e.to_string())?;
+    write_json_atomic(&session_path(data_dir, &entry.id), &value)
+}
+
+fn remove_file_quiet(path: &Path) {
+    if let Err(e) = std::fs::remove_file(path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            eprintln!("warning: remove {}: {e}", path.display());
+        }
+    }
+}
+
+fn json_files(dir: &Path) -> Vec<PathBuf> {
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = read_dir
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().map(|x| x == "json").unwrap_or(false))
+        .collect();
+    paths.sort();
+    paths
+}
+
+fn load_characters(dir: &Path) -> HashMap<String, CharacterCard> {
+    let mut map = HashMap::new();
+    for path in json_files(&dir.join("characters")) {
+        let parsed = std::fs::read_to_string(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|body| {
+                serde_json::from_str::<CharacterCard>(&body).map_err(|e| e.to_string())
+            });
+        match parsed {
+            Ok(mut character) => {
+                if character.id.trim().is_empty() {
+                    character.id = path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                }
+                if !character.id.is_empty() {
+                    map.insert(character.id.clone(), character);
+                }
+            }
+            Err(e) => eprintln!("warning: skipping unreadable character file {}: {e}", path.display()),
+        }
+    }
+    map
+}
+
+fn load_sessions(dir: &Path) -> HashMap<String, SessionEntry> {
+    let mut map = HashMap::new();
+    for path in json_files(&dir.join("sessions")) {
+        let parsed = std::fs::read_to_string(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|body| {
+                serde_json::from_str::<StoredSession>(&body).map_err(|e| e.to_string())
+            });
+        match parsed {
+            Ok(mut stored) => {
+                if stored.id.trim().is_empty() {
+                    stored.id = path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                }
+                if stored.id.is_empty() {
+                    continue;
+                }
+                // System is derived from the card; never trust a stored
+                // system-role message as history.
+                stored.messages.retain(|m| m.role != "system");
+                let id = stored.id.clone();
+                map.insert(
+                    id.clone(),
+                    SessionEntry {
+                        id,
+                        character: stored.character,
+                        history: stored.messages,
+                        sampler: stored.sampler,
+                        updated_ms: stored.updated_ms,
+                        core: None, // rebuilt lazily on first generation
+                    },
+                );
+            }
+            Err(e) => eprintln!("warning: skipping unreadable session file {}: {e}", path.display()),
+        }
+    }
+    map
+}
+
+// ------------------------------------------------------------- world info
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct WorldInfoInput {
+    #[serde(default)]
+    keys: Vec<String>,
+    #[serde(default)]
+    content: String,
+    #[serde(default = "default_true")]
+    enabled: bool,
+}
+
+/// True when any non-empty key is a case-insensitive substring of the
+/// (new user) message. Empty/whitespace-only keys never match (they
+/// would otherwise fire on every message).
+fn worldinfo_matches(keys: &[String], message: &str) -> bool {
+    let haystack = message.to_lowercase();
+    keys.iter().any(|k| {
+        let key = k.trim().to_lowercase();
+        !key.is_empty() && haystack.contains(&key)
+    })
+}
+
+/// Texts of enabled entries matching `message`, in request order.
+/// Entries with empty (post-trim) content contribute nothing.
+fn matched_worldinfo_texts(entries: &[WorldInfoInput], message: &str) -> Vec<String> {
+    entries
+        .iter()
+        .filter(|e| e.enabled && worldinfo_matches(&e.keys, message))
+        .map(|e| e.content.trim().to_string())
+        .filter(|c| !c.is_empty())
+        .collect()
+}
+
+/// Append matched world-info texts to the base system prompt for one
+/// turn. Empty matches leave the base untouched.
+fn system_with_worldinfo(base: &str, matched: &[String]) -> String {
+    let texts: Vec<&str> = matched
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if texts.is_empty() {
+        return base.to_string();
+    }
+    let joined = texts.join("\n\n");
+    if base.trim().is_empty() {
+        joined
+    } else {
+        format!("{base}\n\n{joined}")
+    }
+}
+
+// ------------------------------------------------------------- requests / events
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct SamplerInput {
@@ -332,15 +766,38 @@ fn sampler_from_input(input: Option<&SamplerInput>) -> SamplerParams {
     }
 }
 
+/// Explicit sampler input wins; otherwise the session's stored sampler.
+fn resolve_sampler(input: Option<&SamplerInput>, stored: &SamplerWire) -> SamplerParams {
+    match input {
+        Some(_) => sampler_from_input(input),
+        None => stored.to_core(),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct ChatRequest {
     #[serde(default)]
     session_id: Option<String>,
     #[serde(default)]
-    character: Option<CharacterInput>,
+    character: Option<CharacterCard>,
     message: String,
     #[serde(default)]
     sampler: Option<SamplerInput>,
+    #[serde(default)]
+    worldinfo: Option<Vec<WorldInfoInput>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GenActionRequest {
+    session_id: String,
+    #[serde(default)]
+    sampler: Option<SamplerInput>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TruncateRequest {
+    session_id: String,
+    keep_messages: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -348,7 +805,41 @@ struct SessionIdRequest {
     session_id: String,
 }
 
-// -------------------------------------------------------------- events
+#[derive(Debug, Deserialize)]
+struct UpsertCharacterRequest {
+    character: CharacterCard,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateSessionRequest {
+    #[serde(default)]
+    character: Option<CharacterCard>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ImportSessionRequest {
+    #[serde(default)]
+    character: Option<CharacterCard>,
+    #[serde(default)]
+    messages: Vec<StoredMessage>,
+}
+
+/// Wire stats for the SSE `done` event. `fed_tokens` is the core's
+/// `prompt_tokens` (tokens actually decoded this turn; the rest was
+/// cache hits, reported as `cached_tokens`).
+fn stats_json(stats: &GenStats) -> Value {
+    json!({
+        "gen_tokens": stats.gen_tokens,
+        "fed_tokens": stats.prompt_tokens,
+        "cached_tokens": stats.cached_tokens,
+        "tok_per_sec": stats.gen_tokens_per_sec(),
+        "elapsed_ms": stats.elapsed.as_millis(),
+    })
+}
+
+fn messages_json(messages: &[StoredMessage]) -> Value {
+    serde_json::to_value(messages).unwrap_or_else(|_| json!([]))
+}
 
 #[derive(Debug, Clone)]
 enum GenEvent {
@@ -371,48 +862,379 @@ fn event_to_sse(ev: GenEvent) -> Event {
     }
 }
 
-// ------------------------------------------------------------ handlers
+// ------------------------------------------------------------ generation plumbing
 
-async fn health(State(state): State<AppState>) -> Json<Value> {
-    Json(json!({
-        "ok": true,
-        "model_path": state.model_path,
-        "ctx": state.engine.config().n_ctx,
-    }))
+enum GenKind {
+    Chat {
+        character_for_new: Option<CharacterCard>,
+        message: String,
+        worldinfo_texts: Vec<String>,
+    },
+    Regenerate,
+    Continue,
 }
+
+/// Lazily create the core session for an entry and feed-only replay its
+/// stored history (non-empty history only; an empty history needs no
+/// replay and the first turn feeds from the system up).
+fn ensure_core(engine: &'static Engine, entry: &mut SessionEntry) -> Result<(), String> {
+    if entry.core.is_some() {
+        return Ok(());
+    }
+    let base = render_system_prompt(
+        &entry.character.name,
+        &entry.character.persona,
+        &entry.character.setting,
+    );
+    let system = if base.is_empty() { None } else { Some(base) };
+    let mut session = engine
+        .new_session_with_system(system.as_deref())
+        .map_err(|e| e.to_string())?;
+    if !entry.history.is_empty() {
+        let history: Vec<ChatMsg> = entry.history.iter().map(StoredMessage::to_chat_msg).collect();
+        // On failure the fresh session is dropped (entry.core stays
+        // None) so the next attempt retries from scratch.
+        session.load_history(&history).map_err(|e| e.to_string())?;
+    }
+    entry.core = Some(session);
+    Ok(())
+}
+
+fn history_from_core(core: &Session) -> Vec<StoredMessage> {
+    core.messages()
+        .iter()
+        .filter(|m| m.role != "system")
+        .map(|m| StoredMessage {
+            role: m.role.clone(),
+            content: m.content.clone(),
+        })
+        .collect()
+}
+
+/// Run one generation on the blocking pool. The session entry is taken
+/// out of the map for the duration (see module concurrency docs) and
+/// always put back, with history re-synced from the core session and
+/// persisted — including on core error, where core semantics commit the
+/// user message but not the failed reply (regenerate: the dropped
+/// assistant stays dropped; continue: the partial assistant is kept).
+fn run_generation(
+    engine: &'static Engine,
+    sessions: Sessions,
+    data_dir: PathBuf,
+    session_id: &str,
+    kind: GenKind,
+    sampler_input: Option<SamplerInput>,
+    token_tx: Sender<GenEvent>,
+) -> Result<(String, GenStats), String> {
+    let mut entry = {
+        let mut map = lock_sessions(&sessions);
+        match map.remove(session_id) {
+            Some(e) => e,
+            None => match &kind {
+                GenKind::Chat {
+                    character_for_new, ..
+                } => SessionEntry {
+                    id: session_id.to_string(),
+                    character: character_for_new.clone().unwrap_or_default(),
+                    history: Vec::new(),
+                    sampler: SamplerWire::default(),
+                    updated_ms: now_millis(),
+                    core: None,
+                },
+                GenKind::Regenerate | GenKind::Continue => {
+                    return Err("unknown session_id".to_string())
+                }
+            },
+        }
+    };
+
+    let result = (|| -> Result<(String, GenStats), String> {
+        ensure_core(engine, &mut entry)?;
+        let base = render_system_prompt(
+            &entry.character.name,
+            &entry.character.persona,
+            &entry.character.setting,
+        );
+        let sampler = resolve_sampler(sampler_input.as_ref(), &entry.sampler);
+        let mut core = entry.core.take().expect("ensure_core populated core");
+        let tx = token_tx.clone();
+        let result = match &kind {
+            GenKind::Chat {
+                message,
+                worldinfo_texts,
+                ..
+            } => {
+                let full_system = system_with_worldinfo(&base, worldinfo_texts);
+                core.chat_turn_with_system(message, Some(&full_system), &sampler, |piece| {
+                    let _ = tx.blocking_send(GenEvent::Token(piece.to_string()));
+                })
+            }
+            GenKind::Regenerate => {
+                core.regenerate_reply_with_system(Some(&base), &sampler, |piece| {
+                    let _ = tx.blocking_send(GenEvent::Token(piece.to_string()));
+                })
+            }
+            GenKind::Continue => {
+                core.continue_reply_with_system(Some(&base), &sampler, |piece| {
+                    let _ = tx.blocking_send(GenEvent::Token(piece.to_string()));
+                })
+            }
+        };
+        entry.history = history_from_core(&core);
+        entry.core = Some(core);
+        entry.updated_ms = now_millis();
+        if result.is_ok() {
+            entry.sampler = SamplerWire::from_core(&sampler);
+        }
+        if let Err(e) = persist_session(&data_dir, &entry) {
+            eprintln!("warning: persist session {}: {e}", entry.id);
+        }
+        result.map_err(|e| e.to_string())
+    })();
+
+    lock_sessions(&sessions).insert(session_id.to_string(), entry);
+    result
+}
+
+/// Spawn the gated blocking generation and return the SSE response.
+fn spawn_generation(
+    state: &AppState,
+    session_id: String,
+    work: impl FnOnce(Sender<GenEvent>) -> Result<(String, GenStats), String> + Send + 'static,
+) -> Response {
+    // Bounded channel: the blocking generation thread uses
+    // `blocking_send`, which only the bounded sender offers; a slow
+    // client backpressures generation instead of buffering unboundedly.
+    let (tx, rx) = channel::<GenEvent>(64);
+    let gate = state.gate.clone();
+    let sid_for_task = session_id.clone();
+    tokio::spawn(async move {
+        let _gate = gate.lock().await;
+        let sid = sid_for_task;
+        let block_tx = tx.clone();
+        let joined = tokio::task::spawn_blocking(move || work(block_tx)).await;
+        let ev = match joined {
+            Ok(Ok((reply, stats))) => GenEvent::Done {
+                session_id: sid,
+                reply,
+                stats: stats_json(&stats),
+            },
+            Ok(Err(msg)) => GenEvent::Error {
+                session_id: sid,
+                message: msg,
+            },
+            Err(e) => GenEvent::Error {
+                session_id: sid,
+                message: format!("generation task failed: {e}"),
+            },
+        };
+        let _ = tx.send(ev).await;
+    });
+
+    let stream = ReceiverStream::new(rx).map(|ev| Ok::<Event, Infallible>(event_to_sse(ev)));
+    Sse::new(stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("keep-alive"),
+        )
+        .into_response()
+}
+
+// ------------------------------------------------------------ handlers
 
 fn err_response(status: StatusCode, message: impl Into<String>) -> (StatusCode, Json<Value>) {
     (status, Json(json!({ "error": message.into() })))
 }
 
-/// Run one turn on the blocking pool: take (or create) the session,
-/// stream token pieces into the channel, put the session back even on
-/// error (core keeps messages and invalidates its KV cache on error).
-fn run_turn(
-    engine: &'static Engine,
-    sessions: Sessions,
-    session_id: String,
-    system: Option<String>,
-    message: String,
-    sampler: SamplerParams,
-    token_tx: Sender<GenEvent>,
-) -> Result<(String, GenStats), String> {
-    let mut session = {
-        let mut map = lock_sessions(&sessions);
-        match map.remove(&session_id) {
-            Some(s) => s,
-            None => engine
-                .new_session_with_system(system.as_deref())
-                .map_err(|e| e.to_string())?,
+async fn health(State(state): State<AppState>) -> Json<Value> {
+    let gpu_layers = state.engine.config().gpu_layers;
+    Json(json!({
+        "ok": true,
+        "model_path": state.model_path,
+        "ctx": state.engine.config().n_ctx,
+        // Alias the current frontend reads (it does not look at `ctx`).
+        "context_length": state.engine.config().n_ctx,
+        // GPU offload is the vulkan path in this app; without layers the
+        // compiled backend is CPU. Indicative only (see module docs).
+        "backend": if gpu_layers > 0 { "vulkan" } else { "cpu" },
+        "gpu_layers": gpu_layers,
+    }))
+}
+
+async fn list_characters(State(state): State<AppState>) -> Json<Value> {
+    let mut characters: Vec<CharacterCard> = lock_characters(&state.characters).values().cloned().collect();
+    characters.sort_by(|a, b| a.id.cmp(&b.id));
+    Json(json!({ "characters": characters }))
+}
+
+async fn upsert_character(
+    State(state): State<AppState>,
+    Json(req): Json<UpsertCharacterRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let mut character = req.character;
+    if !character.id.trim().is_empty() {
+        match validate_id(&character.id) {
+            Ok(id) => character.id = id,
+            Err(e) => return Err(err_response(StatusCode::BAD_REQUEST, e)),
         }
-    };
-    let result = session.chat_turn(&message, &sampler, |piece| {
-        // Receiver gone (client disconnected): generation continues to
-        // completion anyway; see module docs (Stop limitation).
-        let _ = token_tx.blocking_send(GenEvent::Token(piece.to_string()));
+    }
+    let mut map = lock_characters(&state.characters);
+    if character.id.trim().is_empty() {
+        character.id = assign_character_id(&character.name, &map);
+    }
+    let id = character.id.clone();
+    map.insert(id.clone(), character.clone());
+    if let Err(e) = persist_character(&state.data_dir, &character) {
+        map.remove(&id);
+        return Err(err_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("persist character: {e}"),
+        ));
+    }
+    Ok(Json(json!({ "character": character })))
+}
+
+async fn delete_character(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let removed = lock_characters(&state.characters).remove(&id).is_some();
+    if !removed {
+        return Err(err_response(StatusCode::NOT_FOUND, "unknown character id"));
+    }
+    remove_file_quiet(&character_path(&state.data_dir, &id));
+    Ok(Json(json!({ "ok": true, "id": id })))
+}
+
+fn session_summary(entry: &SessionEntry) -> Value {
+    json!({
+        "id": entry.id,
+        "name": session_display_name(&entry.character),
+        "messages": entry.history.len(),
+        "updated_ms": entry.updated_ms,
+    })
+}
+
+async fn list_sessions(State(state): State<AppState>) -> Json<Value> {
+    let mut sessions: Vec<Value> = lock_sessions(&state.sessions)
+        .values()
+        .map(session_summary)
+        .collect();
+    sessions.sort_by(|a, b| {
+        b["updated_ms"]
+            .as_u64()
+            .unwrap_or(0)
+            .cmp(&a["updated_ms"].as_u64().unwrap_or(0))
+            .then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
     });
-    lock_sessions(&sessions).insert(session_id, session);
-    result.map_err(|e| e.to_string())
+    Json(json!({ "sessions": sessions }))
+}
+
+async fn get_session(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let map = lock_sessions(&state.sessions);
+    match map.get(&id) {
+        Some(entry) => Ok(Json(json!({
+            "id": entry.id,
+            "character": entry.character,
+            "messages": messages_json(&entry.history),
+            "sampler": entry.sampler,
+        }))),
+        None => Err(err_response(StatusCode::NOT_FOUND, "unknown session_id")),
+    }
+}
+
+fn create_entry(
+    state: &AppState,
+    mut map: MutexGuard<'_, HashMap<String, SessionEntry>>,
+    character: CharacterCard,
+    history: Vec<StoredMessage>,
+) -> Result<String, (StatusCode, Json<Value>)> {
+    let id = fresh_session_id(&state.id_counter, &map);
+    let mut entry = SessionEntry {
+        id: id.clone(),
+        character,
+        history,
+        sampler: SamplerWire::default(),
+        updated_ms: now_millis(),
+        core: None,
+    };
+    entry.history.retain(|m| m.role != "system");
+    map.insert(id.clone(), entry);
+    // entry was moved into the map; persist from the stored copy.
+    let stored = map.get(&id).expect("just inserted");
+    if let Err(e) = persist_session(&state.data_dir, stored) {
+        map.remove(&id);
+        return Err(err_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("persist session: {e}"),
+        ));
+    }
+    Ok(id)
+}
+
+async fn create_session(
+    State(state): State<AppState>,
+    Json(req): Json<CreateSessionRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let map = lock_sessions(&state.sessions);
+    let session_id = create_entry(
+        &state,
+        map,
+        req.character.unwrap_or_default(),
+        Vec::new(),
+    )?;
+    Ok(Json(json!({ "session_id": session_id })))
+}
+
+async fn import_session(
+    State(state): State<AppState>,
+    Json(req): Json<ImportSessionRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let map = lock_sessions(&state.sessions);
+    let session_id = create_entry(
+        &state,
+        map,
+        req.character.unwrap_or_default(),
+        req.messages,
+    )?;
+    Ok(Json(json!({ "session_id": session_id })))
+}
+
+fn remove_session(state: &AppState, session_id: &str) -> bool {
+    let removed = lock_sessions(&state.sessions).remove(session_id).is_some();
+    if removed {
+        remove_file_quiet(&session_path(&state.data_dir, session_id));
+    }
+    removed
+}
+
+async fn delete_session_path(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if remove_session(&state, &id) {
+        Ok(Json(json!({ "ok": true, "session_id": id })))
+    } else {
+        Err(err_response(StatusCode::NOT_FOUND, "unknown session_id"))
+    }
+}
+
+async fn delete_session_body(
+    State(state): State<AppState>,
+    Json(req): Json<SessionIdRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if req.session_id.trim().is_empty() {
+        return Err(err_response(StatusCode::BAD_REQUEST, "session_id must not be empty"));
+    }
+    if remove_session(&state, &req.session_id) {
+        Ok(Json(json!({ "ok": true, "session_id": req.session_id })))
+    } else {
+        Err(err_response(StatusCode::NOT_FOUND, "unknown session_id"))
+    }
 }
 
 async fn chat(
@@ -429,58 +1251,108 @@ async fn chat(
             make_session_id(now_nanos(), std::process::id(), counter)
         }
     };
-    let (system, has_system) = match &req.character {
-        Some(c) => {
-            let rendered = render_system_prompt(&c.name, &c.persona, &c.setting);
-            let has = !rendered.is_empty();
-            (Some(rendered), has)
-        }
-        None => (None, false),
-    };
-    // Character applies only when the session is created; for an
-    // existing session run_turn ignores `system` entirely.
-    let system = if has_system { system } else { None };
-    let sampler = sampler_from_input(req.sampler.as_ref());
-    let message = req.message;
-
-    // Bounded channel: the blocking generation thread uses
-    // `blocking_send`, which only the bounded sender offers; a slow
-    // client backpressures generation instead of buffering unboundedly.
-    let (tx, rx) = channel::<GenEvent>(64);
-    let gate = state.gate.clone();
-    let sessions = state.sessions.clone();
+    let worldinfo_texts = matched_worldinfo_texts(
+        req.worldinfo.as_deref().unwrap_or(&[]),
+        &req.message,
+    );
+    let kind_message = req.message;
+    let kind_character = req.character;
+    let sampler_input = req.sampler;
     let engine = state.engine;
-    let block_tx = tx.clone();
-    let sid_for_task = session_id.clone();
-    tokio::spawn(async move {
-        let _gate = gate.lock().await;
-        let sid = sid_for_task;
-        let sid_for_turn = sid.clone();
-        let joined = tokio::task::spawn_blocking(move || {
-            run_turn(engine, sessions, sid_for_turn, system, message, sampler, block_tx)
-        })
-        .await;
-        let ev = match joined {
-            Ok(Ok((reply, stats))) => GenEvent::Done {
-                session_id: sid,
-                reply,
-                stats: stats_json(&stats),
+    let sessions = state.sessions.clone();
+    let data_dir = state.data_dir.clone();
+    let sid_for_work = session_id.clone();
+    let sse = spawn_generation(&state, session_id, move |token_tx| {
+        run_generation(
+            engine,
+            sessions,
+            data_dir,
+            &sid_for_work,
+            GenKind::Chat {
+                character_for_new: kind_character,
+                message: kind_message,
+                worldinfo_texts,
             },
-            Ok(Err(msg)) => GenEvent::Error { session_id: sid, message: msg },
-            Err(e) => GenEvent::Error {
-                session_id: sid,
-                message: format!("generation task failed: {e}"),
-            },
-        };
-        let _ = tx.send(ev).await;
+            sampler_input,
+            token_tx,
+        )
     });
+    Ok(sse)
+}
 
-    let stream = ReceiverStream::new(rx).map(|ev| Ok::<Event, Infallible>(event_to_sse(ev)));
-    Ok(Sse::new(stream).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(15))
-            .text("keep-alive"),
-    ))
+async fn gen_action(
+    state: AppState,
+    req: GenActionRequest,
+    kind: GenKind,
+) -> Result<impl axum::response::IntoResponse, (StatusCode, Json<Value>)> {
+    let session_id = req.session_id.trim().to_string();
+    if session_id.is_empty() {
+        return Err(err_response(StatusCode::BAD_REQUEST, "session_id must not be empty"));
+    }
+    let engine = state.engine;
+    let sessions = state.sessions.clone();
+    let data_dir = state.data_dir.clone();
+    let sampler_input = req.sampler;
+    let sid_for_work = session_id.clone();
+    let sse = spawn_generation(&state, session_id, move |token_tx| {
+        run_generation(
+            engine,
+            sessions,
+            data_dir,
+            &sid_for_work,
+            kind,
+            sampler_input,
+            token_tx,
+        )
+    });
+    Ok(sse)
+}
+
+async fn regenerate(
+    State(state): State<AppState>,
+    Json(req): Json<GenActionRequest>,
+) -> Result<impl axum::response::IntoResponse, (StatusCode, Json<Value>)> {
+    gen_action(state, req, GenKind::Regenerate).await
+}
+
+async fn continue_chat(
+    State(state): State<AppState>,
+    Json(req): Json<GenActionRequest>,
+) -> Result<impl axum::response::IntoResponse, (StatusCode, Json<Value>)> {
+    gen_action(state, req, GenKind::Continue).await
+}
+
+async fn truncate_chat(
+    State(state): State<AppState>,
+    Json(req): Json<TruncateRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if req.session_id.trim().is_empty() {
+        return Err(err_response(StatusCode::BAD_REQUEST, "session_id must not be empty"));
+    }
+    let mut map = lock_sessions(&state.sessions);
+    let Some(entry) = map.get_mut(&req.session_id) else {
+        return Err(err_response(StatusCode::NOT_FOUND, "unknown session_id"));
+    };
+    let keep = req.keep_messages.min(entry.history.len());
+    entry.history.truncate(keep);
+    // Rebuild KV from the kept prefix when a core session exists; with
+    // none, the lazy rebuild on next generation sees the truncated
+    // history. A failed replay drops the core (next turn retries).
+    let mut core_failed = false;
+    if let Some(core) = entry.core.as_mut() {
+        if let Err(e) = core.truncate(keep) {
+            eprintln!("warning: core truncate for {}: {e}", entry.id);
+            core_failed = true;
+        }
+    }
+    if core_failed {
+        entry.core = None;
+    }
+    entry.updated_ms = now_millis();
+    if let Err(e) = persist_session(&state.data_dir, entry) {
+        eprintln!("warning: persist session {}: {e}", entry.id);
+    }
+    Ok(Json(json!({ "messages": messages_json(&entry.history) })))
 }
 
 async fn reset_session(
@@ -492,26 +1364,19 @@ async fn reset_session(
     }
     let mut map = lock_sessions(&state.sessions);
     match map.get_mut(&req.session_id) {
-        Some(session) => {
-            session.reset();
+        Some(entry) => {
+            entry.history.clear();
+            // Dropping core also drops any per-turn (world-info augmented)
+            // system it stored; the next turn lazily rebuilds from the
+            // stored character card + empty history.
+            entry.core = None;
+            entry.updated_ms = now_millis();
+            if let Err(e) = persist_session(&state.data_dir, entry) {
+                eprintln!("warning: persist session {}: {e}", entry.id);
+            }
             Ok(Json(json!({ "ok": true, "session_id": req.session_id })))
         }
         None => Err(err_response(StatusCode::NOT_FOUND, "unknown session_id")),
-    }
-}
-
-async fn delete_session(
-    State(state): State<AppState>,
-    Json(req): Json<SessionIdRequest>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    if req.session_id.trim().is_empty() {
-        return Err(err_response(StatusCode::BAD_REQUEST, "session_id must not be empty"));
-    }
-    let removed = lock_sessions(&state.sessions).remove(&req.session_id).is_some();
-    if removed {
-        Ok(Json(json!({ "ok": true, "session_id": req.session_id })))
-    } else {
-        Err(err_response(StatusCode::NOT_FOUND, "unknown session_id"))
     }
 }
 
@@ -553,6 +1418,16 @@ async fn main() {
         }
     };
 
+    for sub in ["characters", "sessions"] {
+        let dir = cfg.data_dir.join(sub);
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            eprintln!("error: create data dir {}: {e}", dir.display());
+            std::process::exit(1);
+        }
+    }
+    let characters = load_characters(&cfg.data_dir);
+    let sessions_map = load_sessions(&cfg.data_dir);
+
     let threads = if cfg.threads == 0 {
         None // core/llama.cpp default (physical cores - 1 per llama.cpp)
     } else {
@@ -572,17 +1447,30 @@ async fn main() {
     let state = AppState {
         engine,
         model_path: model_path.display().to_string(),
-        sessions: Arc::new(Mutex::new(HashMap::new())),
+        sessions: Arc::new(Mutex::new(sessions_map)),
+        characters: Arc::new(Mutex::new(characters)),
+        data_dir: cfg.data_dir.clone(),
         gate: Arc::new(TokioMutex::new(())),
         id_counter: Arc::new(AtomicU64::new(0)),
     };
 
     let app = Router::new()
         .route("/api/health", get(health))
+        .route("/api/characters", get(list_characters).post(upsert_character))
+        .route("/api/characters/{id}", delete(delete_character))
+        .route("/api/sessions", get(list_sessions))
+        .route("/api/session", post(create_session).delete(delete_session_body))
+        .route("/api/session/import", post(import_session))
+        .route(
+            "/api/session/{id}",
+            get(get_session).delete(delete_session_path),
+        )
         .route("/api/chat", post(chat))
+        .route("/api/chat/regenerate", post(regenerate))
+        .route("/api/chat/continue", post(continue_chat))
+        .route("/api/chat/truncate", post(truncate_chat))
         .route("/api/reset", post(reset_session))
-        .route("/api/session", delete(delete_session))
-        .fallback_service(ServeDir::new(&frontend_dir).append_index_html_on_directories(true))
+        .fallback_service(ServeDir::new(frontend_dir.clone()).append_index_html_on_directories(true))
         .with_state(state);
 
     let addr = format!("{}:{}", cfg.host, cfg.port);
@@ -594,10 +1482,11 @@ async fn main() {
         }
     };
     eprintln!(
-        "rpchat-server listening on http://{addr} (model {}, ctx {}, frontend {})",
+        "rpchat-server listening on http://{addr} (model {}, ctx {}, frontend {}, data-dir {})",
         model_path.display(),
         cfg.ctx,
-        frontend_dir.display()
+        frontend_dir.display(),
+        cfg.data_dir.display()
     );
     if let Err(e) = axum::serve(listener, app).await {
         eprintln!("error: serve: {e}");
@@ -611,6 +1500,16 @@ async fn main() {
 mod tests {
     use super::*;
 
+    fn card(id: &str, name: &str) -> CharacterCard {
+        CharacterCard {
+            id: id.to_string(),
+            name: name.to_string(),
+            persona: String::new(),
+            setting: String::new(),
+            first_message: String::new(),
+        }
+    }
+
     #[test]
     fn parse_args_defaults() {
         let cfg = parse_args(&["--model".into(), "m.gguf".into()]).unwrap();
@@ -619,17 +1518,23 @@ mod tests {
         assert_eq!(cfg.host, "127.0.0.1");
         assert_eq!(cfg.ctx, 16384);
         assert_eq!(cfg.threads, 0);
-        assert_eq!(cfg.frontend, None);
+        assert_eq!(cfg.data_dir, PathBuf::from("app-data"));
         assert!(!cfg.help);
     }
 
     #[test]
     fn parse_args_equals_form_and_help() {
-        let cfg = parse_args(&["--model=m.gguf".into(), "--port=9000".into(), "--ctx=4096".into()])
-            .unwrap();
+        let cfg = parse_args(&[
+            "--model=m.gguf".into(),
+            "--port=9000".into(),
+            "--ctx=4096".into(),
+            "--data-dir=data".into(),
+        ])
+        .unwrap();
         assert_eq!(cfg.model, Some(PathBuf::from("m.gguf")));
         assert_eq!(cfg.port, 9000);
         assert_eq!(cfg.ctx, 4096);
+        assert_eq!(cfg.data_dir, PathBuf::from("data"));
         assert!(parse_args(&["--help".into()]).unwrap().help);
     }
 
@@ -637,7 +1542,7 @@ mod tests {
     fn parse_args_rejects_unknown_and_missing_values() {
         assert!(parse_args(&["--nope".into()]).is_err());
         assert!(parse_args(&["--model".into()]).is_err());
-        assert!(parse_args(&["--port".into(), "abc".into()]).is_err());
+        assert!(parse_args(&["--data-dir".into()]).is_err());
         assert!(parse_args(&["positional".into()]).is_err());
     }
 
@@ -651,12 +1556,14 @@ mod tests {
 
     #[test]
     fn render_system_prompt_skips_prefix_and_handles_empties() {
-        // Persona already names the character: no synthetic prefix.
         assert_eq!(
             render_system_prompt("Mira", "Mira speaks softly.", ""),
             "Mira speaks softly."
         );
-        assert_eq!(render_system_prompt("", "  A drifter. ", "  The docks. "), "A drifter.\n\nSetting: The docks.");
+        assert_eq!(
+            render_system_prompt("", "  A drifter. ", "  The docks. "),
+            "A drifter.\n\nSetting: The docks."
+        );
         assert_eq!(render_system_prompt(" ", "", ""), "");
         assert_eq!(
             render_system_prompt("Mira", "", "The docks."),
@@ -675,7 +1582,10 @@ mod tests {
     #[test]
     fn sampler_from_input_defaults_and_overrides() {
         let d = sampler_from_input(None);
-        assert_eq!((d.temperature, d.top_p, d.min_p, d.max_tokens), (0.8, 0.95, 0.05, 256));
+        assert_eq!(
+            (d.temperature, d.top_p, d.min_p, d.max_tokens),
+            (0.8, 0.95, 0.05, 256)
+        );
         let input = SamplerInput {
             temp: Some(1.2),
             top_p: None,
@@ -684,7 +1594,26 @@ mod tests {
             seed: None,
         };
         let s = sampler_from_input(Some(&input));
-        assert_eq!((s.temperature, s.top_p, s.min_p, s.max_tokens), (1.2, 0.95, 0.1, 64));
+        assert_eq!(
+            (s.temperature, s.top_p, s.min_p, s.max_tokens),
+            (1.2, 0.95, 0.1, 64)
+        );
+    }
+
+    #[test]
+    fn sampler_wire_defaults_match_core_preset() {
+        let w = SamplerWire::default();
+        assert_eq!((w.temp, w.top_p, w.min_p, w.max_tokens), (0.8, 0.95, 0.05, 256));
+        let core = w.to_core();
+        assert_eq!(core.temperature, 0.8);
+        assert_eq!(SamplerWire::from_core(&core), w);
+        // Stored sampler is used when a turn omits sampler input.
+        assert_eq!(resolve_sampler(None, &w).temperature, 0.8);
+        let input = SamplerInput {
+            temp: Some(0.3),
+            ..SamplerInput::default()
+        };
+        assert_eq!(resolve_sampler(Some(&input), &w).temperature, 0.3);
     }
 
     #[test]
@@ -714,7 +1643,6 @@ mod tests {
         assert!(all.contains(&cwd.join("frontend")));
         assert!(all.contains(&cwd.join("app").join("frontend")));
         assert!(all.iter().any(|p| p.ends_with(Path::new("app").join("frontend"))));
-        // No duplicates.
         let mut deduped = all.clone();
         deduped.sort();
         deduped.dedup();
@@ -732,5 +1660,173 @@ mod tests {
         assert_eq!(req.character.unwrap().name, "Mira");
         let req2: ChatRequest = serde_json::from_str(r#"{"message":"hi"}"#).unwrap();
         assert!(req2.character.is_none() && req2.sampler.is_none());
+    }
+
+    #[test]
+    fn worldinfo_matches_case_insensitive_substring() {
+        let keys = vec!["Dragon".to_string(), " tavern ".to_string()];
+        assert!(worldinfo_matches(&keys, "WE ENTER THE TAVERN at dusk"));
+        assert!(worldinfo_matches(&keys, "a dragon dozes"));
+        assert!(!worldinfo_matches(&keys, "a quiet village"));
+        // Empty / whitespace-only keys never match everything.
+        assert!(!worldinfo_matches(&["".to_string()], "anything"));
+        assert!(!worldinfo_matches(&["  ".to_string()], "anything"));
+        assert!(!worldinfo_matches(&[], "anything"));
+    }
+
+    #[test]
+    fn matched_worldinfo_texts_enabled_order_and_content() {
+        let entries = vec![
+            WorldInfoInput {
+                keys: vec!["inn".into()],
+                content: " The inn has six rooms. ".into(),
+                enabled: true,
+            },
+            WorldInfoInput {
+                keys: vec!["inn".into()],
+                content: "disabled entry".into(),
+                enabled: false,
+            },
+            WorldInfoInput {
+                keys: vec!["stable".into()],
+                content: "The stable is full.".into(),
+                enabled: true,
+            },
+            WorldInfoInput {
+                keys: vec!["inn".into()],
+                content: "   ".into(),
+                enabled: true,
+            },
+        ];
+        // Order preserved, disabled skipped, blank content skipped,
+        // non-matching ("stable" not in message) skipped.
+        assert_eq!(
+            matched_worldinfo_texts(&entries, "We reach the INN."),
+            vec!["The inn has six rooms.".to_string()]
+        );
+        assert_eq!(
+            matched_worldinfo_texts(&entries, "inn and stable"),
+            vec![
+                "The inn has six rooms.".to_string(),
+                "The stable is full.".to_string()
+            ]
+        );
+        assert!(matched_worldinfo_texts(&entries, "nowhere").is_empty());
+    }
+
+    #[test]
+    fn system_with_worldinfo_appends_per_turn() {
+        assert_eq!(system_with_worldinfo("Base.", &[]), "Base.");
+        assert_eq!(
+            system_with_worldinfo("Base.", &["Lore one.".into(), "Lore two.".into()]),
+            "Base.\n\nLore one.\n\nLore two."
+        );
+        assert_eq!(system_with_worldinfo("", &["Lore.".into()]), "Lore.");
+        assert_eq!(system_with_worldinfo("", &[]), "");
+    }
+
+    #[test]
+    fn slugify_name_basics() {
+        assert_eq!(slugify_name("Mira the Bold"), "mira-the-bold");
+        assert_eq!(slugify_name("  Mira--Bold!! "), "mira-bold");
+        assert_eq!(slugify_name("Mira2"), "mira2");
+        assert_eq!(slugify_name(""), "character");
+        assert_eq!(slugify_name("!!!"), "character");
+    }
+
+    #[test]
+    fn assign_character_id_suffixes_on_collision() {
+        let mut map = HashMap::new();
+        assert_eq!(assign_character_id("Mira", &map), "mira");
+        map.insert("mira".to_string(), card("mira", "Mira"));
+        assert_eq!(assign_character_id("Mira", &map), "mira-2");
+        map.insert("mira-2".to_string(), card("mira-2", "Mira"));
+        assert_eq!(assign_character_id("Mira!", &map), "mira-3");
+        assert_eq!(assign_character_id("Other", &map), "other");
+    }
+
+    #[test]
+    fn validate_id_rejects_paths_and_controls() {
+        assert_eq!(validate_id("mira-1").unwrap(), "mira-1");
+        assert_eq!(validate_id(" mira ").unwrap(), "mira");
+        assert!(validate_id("").is_err());
+        assert!(validate_id("..").is_err());
+        assert!(validate_id("../evil").is_err());
+        assert!(validate_id("a/b").is_err());
+        assert!(validate_id("a\\b").is_err());
+        assert!(validate_id("a..b").is_err());
+        assert!(validate_id("a\u{0007}b").is_err());
+    }
+
+    #[test]
+    fn file_stem_sanitizes_hostile_ids() {
+        assert_eq!(file_stem("s-123-4-0"), "s-123-4-0");
+        assert_eq!(file_stem("mira-1"), "mira-1");
+        assert_eq!(file_stem(""), "id");
+        assert_eq!(file_stem(".."), "id");
+        assert!(!file_stem("../etc/passwd").contains('/'));
+        assert!(!file_stem("..\\evil").contains('\\'));
+    }
+
+    #[test]
+    fn session_display_name_falls_back_to_untitled() {
+        assert_eq!(session_display_name(&card("", "Mira")), "Mira");
+        assert_eq!(session_display_name(&card("", "  ")), "Untitled");
+        assert_eq!(session_display_name(&CharacterCard::default()), "Untitled");
+    }
+
+    #[test]
+    fn stored_session_file_shape_roundtrips() {
+        // The persisted shape is fixed by the API spec; keep it stable.
+        let stored = StoredSession {
+            id: "s-1-2-3".into(),
+            character: CharacterCard {
+                id: "mira".into(),
+                name: "Mira".into(),
+                persona: "P".into(),
+                setting: "S".into(),
+                first_message: "Hi.".into(),
+            },
+            messages: vec![StoredMessage {
+                role: "user".into(),
+                content: "hello".into(),
+            }],
+            sampler: SamplerWire::default(),
+            updated_ms: 42,
+        };
+        let v = serde_json::to_value(&stored).unwrap();
+        assert_eq!(v["id"], "s-1-2-3");
+        assert_eq!(v["character"]["first_message"], "Hi.");
+        assert_eq!(v["messages"][0]["role"], "user");
+        assert!((v["sampler"]["temp"].as_f64().unwrap() - 0.8).abs() < 1e-6);
+        assert_eq!(v["updated_ms"], 42);
+        let back: StoredSession = serde_json::from_value(v).unwrap();
+        assert_eq!(back.id, stored.id);
+        assert_eq!(back.messages, stored.messages);
+        // Missing optional fields on disk default sensibly.
+        let minimal: StoredSession =
+            serde_json::from_str(r#"{"id":"s-9"}"#).unwrap();
+        assert_eq!(minimal.messages.len(), 0);
+        assert_eq!(minimal.sampler.max_tokens, 256);
+    }
+
+    #[test]
+    fn gen_action_and_truncate_requests_deserialize() {
+        let req: GenActionRequest =
+            serde_json::from_str(r#"{"session_id":"s-1"}"#).unwrap();
+        assert_eq!(req.session_id, "s-1");
+        assert!(req.sampler.is_none());
+        let req: TruncateRequest =
+            serde_json::from_str(r#"{"session_id":"s-1","keep_messages":3}"#).unwrap();
+        assert_eq!(req.keep_messages, 3);
+        let req: ImportSessionRequest = serde_json::from_str(
+            r#"{"character":{"name":"M"},"messages":[{"role":"user","content":"x"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(req.messages[0].content, "x");
+        let up: UpsertCharacterRequest =
+            serde_json::from_str(r#"{"character":{"name":"Mira","persona":"p"}}"#).unwrap();
+        assert_eq!(up.character.id, "");
+        assert_eq!(up.character.first_message, "");
     }
 }

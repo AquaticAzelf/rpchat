@@ -23,6 +23,20 @@
 //!   prefix of the new rendering (rig-r7 style): on a match only the
 //!   suffix is fed; on a mismatch the KV cache is cleared and the whole
 //!   prompt is re-fed ("rebuild").
+//! - Per-turn variants: [`Session::chat_turn_with_system`] replaces the
+//!   system message for that turn (e.g. world-info injection) and stores
+//!   the replacement as the session system, so the next turn prefix-
+//!   verifies against it or rebuilds if the caller restores the base
+//!   system. [`Session::regenerate_reply`] re-generates the reply to a
+//!   trailing user message (dropping a trailing assistant message first).
+//!   [`Session::continue_reply`] continues a trailing assistant message:
+//!   the GGUF chat template cannot express an open (unclosed) assistant
+//!   turn, so continuation renders manual ChatML with the partial
+//!   assistant text left open ([`render_chatml_open_assistant`]) — correct
+//!   for the ChatML/Qwen target model, rebuild-fed rather than
+//!   suffix-fed when its tokenization differs from the sampled tokens.
+//! - [`Session::truncate`] / [`Session::load_history`] rebuild KV by
+//!   feed-only replay (render kept history, decode it, sample nothing).
 
 use std::fmt;
 use std::num::NonZeroU32;
@@ -214,6 +228,39 @@ pub fn render_chatml(messages: &[ChatMsg], add_generation_prompt: bool) -> Strin
         out.push_str("<|im_start|>assistant\n");
     }
     out
+}
+
+/// Render history for continuation: if the last message is an assistant
+/// message it is left *open* (no trailing `<|im_end|>`, partial content
+/// kept verbatim) so generation resumes mid-message. With any other
+/// trailing role this is exactly a generation-prompt render. Manual
+/// ChatML only — see module docs for why continue cannot use the GGUF
+/// chat template.
+pub fn render_chatml_open_assistant(messages: &[ChatMsg]) -> String {
+    match messages.last() {
+        Some(last) if last.role == "assistant" => {
+            let mut out = render_chatml(&messages[..messages.len() - 1], false);
+            out.push_str("<|im_start|>assistant\n");
+            out.push_str(&last.content);
+            out
+        }
+        _ => render_chatml(messages, true),
+    }
+}
+
+/// Number of leading system messages in `messages` (0 or 1 in practice;
+/// a session stores at most one, at index 0).
+pub fn system_prefix_len(messages: &[ChatMsg]) -> usize {
+    match messages.first() {
+        Some(m) if m.role == "system" => 1,
+        _ => 0,
+    }
+}
+
+/// Clamped keep-count for [`Session::truncate`]: never more than the
+/// non-system messages that exist.
+pub fn truncate_keep_len(non_system_len: usize, requested: usize) -> usize {
+    requested.min(non_system_len)
 }
 
 /// Length of the longest common prefix of two token sequences.
@@ -541,6 +588,12 @@ impl Engine {
     }
 }
 
+enum TurnKind<'a> {
+    NewUser(&'a str),
+    Regenerate,
+    Continue,
+}
+
 /// An incremental chat session: a persistent context plus the message and
 /// token history needed to feed only new tokens per turn.
 pub struct Session<'engine> {
@@ -628,17 +681,210 @@ impl<'engine> Session<'engine> {
         &mut self,
         user_text: &str,
         sampler: &SamplerParams,
+        on_token: impl FnMut(&str),
+    ) -> Result<(String, GenStats)> {
+        self.chat_turn_with_system(user_text, None, sampler, on_token)
+    }
+
+    /// Like [`Self::chat_turn`] but with a per-turn system override:
+    /// `Some(system)` replaces the system message for this turn (stored
+    /// as the new session system; `Some("")` means no system message),
+    /// `None` keeps the stored system. A changed system fails the
+    /// prefix check and rebuilds KV from scratch for this turn.
+    pub fn chat_turn_with_system(
+        &mut self,
+        user_text: &str,
+        system_override: Option<&str>,
+        sampler: &SamplerParams,
         mut on_token: impl FnMut(&str),
     ) -> Result<(String, GenStats)> {
-        validate_sampler(sampler)?;
-        if user_text.is_empty() {
-            return err("empty user_text");
+        self.run_turn(
+            system_override,
+            TurnKind::NewUser(user_text),
+            sampler,
+            &mut on_token,
+        )
+    }
+
+    /// Re-generate the reply to the trailing user message: a trailing
+    /// assistant message (if any) is dropped first, then a fresh reply
+    /// is generated (streamed pieces are the full fresh reply). Returns
+    /// `(reply, stats)` like [`Self::chat_turn`].
+    pub fn regenerate_reply(
+        &mut self,
+        sampler: &SamplerParams,
+        on_token: impl FnMut(&str),
+    ) -> Result<(String, GenStats)> {
+        self.regenerate_reply_with_system(None, sampler, on_token)
+    }
+
+    /// [`Self::regenerate_reply`] with a per-turn system override (see
+    /// [`Self::chat_turn_with_system`]).
+    pub fn regenerate_reply_with_system(
+        &mut self,
+        system_override: Option<&str>,
+        sampler: &SamplerParams,
+        mut on_token: impl FnMut(&str),
+    ) -> Result<(String, GenStats)> {
+        self.run_turn(system_override, TurnKind::Regenerate, sampler, &mut on_token)
+    }
+
+    /// Continue the trailing assistant message: the partial assistant
+    /// text is left open (manual ChatML render, see module docs), the
+    /// continuation is generated and streamed (pieces are the
+    /// continuation only), and the stored assistant message becomes
+    /// partial + continuation. Returns `(full_reply, stats)` where
+    /// `stats.gen_tokens` counts continuation tokens only. With a
+    /// trailing user message this behaves like
+    /// [`Self::regenerate_reply`].
+    pub fn continue_reply(
+        &mut self,
+        sampler: &SamplerParams,
+        on_token: impl FnMut(&str),
+    ) -> Result<(String, GenStats)> {
+        self.continue_reply_with_system(None, sampler, on_token)
+    }
+
+    /// [`Self::continue_reply`] with a per-turn system override (see
+    /// [`Self::chat_turn_with_system`]).
+    pub fn continue_reply_with_system(
+        &mut self,
+        system_override: Option<&str>,
+        sampler: &SamplerParams,
+        mut on_token: impl FnMut(&str),
+    ) -> Result<(String, GenStats)> {
+        self.run_turn(system_override, TurnKind::Continue, sampler, &mut on_token)
+    }
+
+    /// Replace the non-system history and rebuild KV by feed-only
+    /// replay (render, decode, sample nothing). System-role entries in
+    /// `history` are ignored; the session's stored system is kept.
+    /// This is how a persisted history is lazily restored into a fresh
+    /// session. On error the cache is left cleared (messages kept).
+    pub fn load_history(&mut self, history: &[ChatMsg]) -> Result<()> {
+        let mut msgs = Vec::with_capacity(history.len() + 1);
+        if let Some(s) = &self.system {
+            msgs.push(ChatMsg::system(s.clone()));
+        }
+        msgs.extend(
+            history
+                .iter()
+                .filter(|m| m.role != "system")
+                .cloned(),
+        );
+        self.messages = msgs;
+        self.rebuild_kv()
+    }
+
+    /// Keep only the first `keep_messages` non-system messages (the
+    /// system message, if any, is always kept) and rebuild KV from the
+    /// kept prefix by feed-only replay. `keep_messages` is clamped to
+    /// the current non-system length ([`truncate_keep_len`]).
+    pub fn truncate(&mut self, keep_messages: usize) -> Result<()> {
+        let prefix = system_prefix_len(&self.messages);
+        let non_system = self.messages.len() - prefix;
+        let keep = truncate_keep_len(non_system, keep_messages);
+        self.messages.truncate(prefix + keep);
+        self.rebuild_kv()
+    }
+
+    /// Feed-only replay of `self.messages` into a cleared KV cache.
+    /// Leaves `token_history`/`kv_len` describing the rendered history
+    /// (closed turns, no generation prompt) so the next turn's render
+    /// prefix-verifies and feeds only its suffix. On error the cache
+    /// stays cleared and messages are kept.
+    fn rebuild_kv(&mut self) -> Result<()> {
+        self.invalidate_cache();
+        if self.messages.is_empty() {
+            return Ok(());
+        }
+        let rendered = self.engine.render_chat(&self.messages, false)?;
+        if rendered.is_empty() {
+            return Ok(());
+        }
+        let tokens = self.engine.tokenize(&rendered);
+        if tokens.is_empty() {
+            return Ok(());
         }
         let n_ctx = self.engine.config.n_ctx as usize;
+        if tokens.len() > n_ctx {
+            return err(format!(
+                "history ({} tokens) exceeds n_ctx ({n_ctx}); cache left cleared",
+                tokens.len()
+            ));
+        }
+        let batch_cap = self.engine.batch_cap();
+        let mut batch = LlamaBatch::new(batch_cap, 1);
+        if let Err(e) = decode_tokens(&mut self.ctx, &mut batch, &tokens, 0, batch_cap) {
+            self.invalidate_cache();
+            return Err(e);
+        }
+        self.kv_len = tokens.len();
+        self.token_history = tokens;
+        Ok(())
+    }
 
-        let mut candidate = self.messages.clone();
-        candidate.push(ChatMsg::user(user_text));
-        let rendered = self.engine.render_chat(&candidate, true)?;
+    fn run_turn(
+        &mut self,
+        system_override: Option<&str>,
+        kind: TurnKind<'_>,
+        sampler: &SamplerParams,
+        on_token: &mut dyn FnMut(&str),
+    ) -> Result<(String, GenStats)> {
+        validate_sampler(sampler)?;
+        let n_ctx = self.engine.config.n_ctx as usize;
+
+        // Effective system: override wins (empty = none), else stored.
+        let effective_system: Option<String> = match system_override {
+            Some(s) if !s.is_empty() => Some(s.to_owned()),
+            Some(_) => None,
+            None => self.system.clone(),
+        };
+        let old_prefix = system_prefix_len(&self.messages);
+        let mut candidate: Vec<ChatMsg> = Vec::with_capacity(self.messages.len() + 1);
+        if let Some(s) = &effective_system {
+            candidate.push(ChatMsg::system(s.clone()));
+        }
+        candidate.extend(self.messages[old_prefix..].iter().cloned());
+
+        let mut open_assistant = false;
+        let mut partial_prefix = String::new();
+        match kind {
+            TurnKind::NewUser(user_text) => {
+                if user_text.is_empty() {
+                    return err("empty user_text");
+                }
+                candidate.push(ChatMsg::user(user_text));
+            }
+            TurnKind::Regenerate => {
+                if matches!(candidate.last(), Some(m) if m.role == "assistant") {
+                    candidate.pop();
+                }
+                if !matches!(candidate.last(), Some(m) if m.role == "user") {
+                    return err("regenerate requires a trailing user message");
+                }
+            }
+            TurnKind::Continue => match candidate.last() {
+                Some(m) if m.role == "assistant" => {
+                    open_assistant = true;
+                    partial_prefix = m.content.clone();
+                }
+                Some(m) if m.role == "user" => {}
+                _ => {
+                    return err(
+                        "continue requires a trailing assistant or user message",
+                    )
+                }
+            },
+        }
+
+        let rendered = if open_assistant {
+            // Chat templates cannot express an open assistant turn; use
+            // manual ChatML (the Qwen target format). See module docs.
+            render_chatml_open_assistant(&candidate)
+        } else {
+            self.engine.render_chat(&candidate, true)?
+        };
         let rendered_tokens = self.engine.tokenize(&rendered);
         if rendered_tokens.is_empty() {
             return err("empty rendered prompt");
@@ -667,8 +913,9 @@ impl<'engine> Session<'engine> {
             return err("internal: empty incremental suffix");
         }
 
-        // Commit the user message only once the size check passed.
+        // Commit candidate messages only once the size check passed.
         self.messages = candidate;
+        self.system = effective_system;
 
         let batch_cap = self.engine.batch_cap();
         let mut batch = LlamaBatch::new(batch_cap, 1);
@@ -689,7 +936,7 @@ impl<'engine> Session<'engine> {
                 rendered_tokens.len() as i32,
                 &mut batch,
                 sampler,
-                &mut on_token,
+                on_token,
                 batch_cap,
             ) {
                 Ok(r) => r,
@@ -722,8 +969,16 @@ impl<'engine> Session<'engine> {
             prompt_elapsed,
             gen_elapsed,
         };
-        self.messages.push(ChatMsg::assistant(run.text.clone()));
-        Ok((run.text, stats))
+        if open_assistant {
+            let full = format!("{partial_prefix}{}", run.text);
+            if let Some(last) = self.messages.last_mut() {
+                last.content = full.clone();
+            }
+            Ok((full, stats))
+        } else {
+            self.messages.push(ChatMsg::assistant(run.text.clone()));
+            Ok((run.text, stats))
+        }
     }
 }
 
@@ -984,6 +1239,63 @@ mod tests {
         sp.top_p = 0.95;
         sp.stop_seqs = vec![String::new()];
         assert!(validate_sampler(&sp).is_err());
+    }
+
+    #[test]
+    fn render_chatml_open_assistant_leaves_partial_open() {
+        let msgs = vec![
+            ChatMsg::system("You are Mira."),
+            ChatMsg::user("Hello?"),
+            ChatMsg::assistant("Half a sent"),
+        ];
+        let rendered = render_chatml_open_assistant(&msgs);
+        assert_eq!(
+            rendered,
+            "<|im_start|>system\nYou are Mira.<|im_end|>\n\
+             <|im_start|>user\nHello?<|im_end|>\n\
+             <|im_start|>assistant\nHalf a sent"
+        );
+        assert!(!rendered.ends_with("<|im_end|>\n"));
+    }
+
+    #[test]
+    fn render_chatml_open_assistant_without_assistant_adds_gen_prompt() {
+        let msgs = vec![ChatMsg::user("Hi")];
+        assert_eq!(
+            render_chatml_open_assistant(&msgs),
+            "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n"
+        );
+        assert_eq!(render_chatml_open_assistant(&[]), "<|im_start|>assistant\n");
+        // Empty partial assistant renders like a fresh generation prompt.
+        let msgs = vec![ChatMsg::user("Hi"), ChatMsg::assistant("")];
+        assert_eq!(
+            render_chatml_open_assistant(&msgs),
+            "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n"
+        );
+    }
+
+    #[test]
+    fn truncate_keep_len_clamps_to_non_system_len() {
+        assert_eq!(truncate_keep_len(4, 0), 0);
+        assert_eq!(truncate_keep_len(4, 2), 2);
+        assert_eq!(truncate_keep_len(4, 4), 4);
+        assert_eq!(truncate_keep_len(4, 99), 4);
+        assert_eq!(truncate_keep_len(0, 3), 0);
+    }
+
+    #[test]
+    fn system_prefix_len_detects_only_leading_system() {
+        assert_eq!(system_prefix_len(&[]), 0);
+        assert_eq!(system_prefix_len(&[ChatMsg::user("x")]), 0);
+        assert_eq!(
+            system_prefix_len(&[ChatMsg::system("s"), ChatMsg::user("x")]),
+            1
+        );
+        // A system message elsewhere is not the stored system slot.
+        assert_eq!(
+            system_prefix_len(&[ChatMsg::user("x"), ChatMsg::system("s")]),
+            0
+        );
     }
 
     #[test]
