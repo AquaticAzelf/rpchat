@@ -127,6 +127,12 @@
       <p id="errorLine" class="error-line" role="alert" hidden></p>
 
       <form id="composer" class="composer">
+        <div class="composer-shortcuts" aria-label="Quick inserts">
+          <button type="button" class="chip chip-small" data-insert="Continue the scene.">Continue</button>
+          <button type="button" class="chip chip-small" data-insert="(Describe the scene in more detail.)">Describe</button>
+          <button type="button" class="chip chip-small" data-insert="Narrator: skip ahead in time.">Skip time</button>
+          <button type="button" class="chip chip-small" data-insert="(OOC: give me three options for what I could do next.)">Options</button>
+        </div>
         <label class="composer-label" for="messageInput">Message</label>
         <textarea id="messageInput" rows="3" placeholder="Write a line to continue"></textarea>
         <div class="composer-actions">
@@ -171,6 +177,7 @@
   <div class="settings-tabs" role="tablist" aria-label="Settings sections">
     <button id="tabSampler" type="button" role="tab" aria-selected="true" aria-controls="samplerPanel">Sampler</button>
     <button id="tabCharacter" type="button" role="tab" aria-selected="false" aria-controls="characterPanel">Character</button>
+    <button id="tabYou" type="button" role="tab" aria-selected="false" aria-controls="youPanel">You</button>
     <button id="tabWorldInfo" type="button" role="tab" aria-selected="false" aria-controls="worldInfoPanel">World info</button>
     <button id="tabDisplay" type="button" role="tab" aria-selected="false" aria-controls="displayPanel">Display</button>
     <button id="tabPresets" type="button" role="tab" aria-selected="false" aria-controls="presetPanel">Presets</button>
@@ -197,6 +204,24 @@
           <label class="field-label" for="maxTokens">Max tokens</label>
           <span class="sampler-spacer" aria-hidden="true"></span>
           <input id="maxTokens" class="number-input wide" type="number" min="1" max="4096" step="1" value="256">
+        </div>
+        <div class="field">
+          <label class="field-label" for="writingStyle">Writing style</label>
+          <select id="writingStyle" class="text-input">
+            <option value="roleplay">Roleplay (default)</option>
+            <option value="literary">Literary</option>
+            <option value="cinematic">Cinematic</option>
+            <option value="terse">Terse</option>
+          </select>
+        </div>
+        <div class="field">
+          <label class="field-label" for="replyLength">Reply length</label>
+          <select id="replyLength" class="text-input">
+            <option value="0">Custom (max tokens)</option>
+            <option value="1">1 paragraph</option>
+            <option value="2">2 paragraphs</option>
+            <option value="3">3 paragraphs</option>
+          </select>
         </div>
         <details class="sampler-advanced">
           <summary class="field-label">Advanced</summary>
@@ -242,6 +267,14 @@
           <span class="field-label">First message</span>
           <textarea id="charFirstMessage" class="text-input" rows="2" placeholder="First message they open with"></textarea>
         </label>
+        <label class="field">
+          <span class="field-label">Reminder (sent every turn)</span>
+          <textarea id="charReminder" class="text-input" rows="2" placeholder="Things the model forgets: stay in character, keep replies short…"></textarea>
+        </label>
+        <label class="field">
+          <span class="field-label">Avatar URL</span>
+          <input id="charAvatarUrl" class="text-input" type="url" placeholder="https://… (optional image)" autocomplete="off">
+        </label>
         <div class="character-helper">
           <input id="characterSteer" class="text-input" type="text" placeholder="Steer (optional) — e.g. richer lore, colder, lewder, more playful" autocomplete="off" aria-label="Improvement direction" list="steerOptions">
           <datalist id="steerOptions">
@@ -282,6 +315,24 @@
       </div>
     </section>
 
+    <section id="youPanel" class="tab-panel" role="tabpanel" aria-labelledby="tabYou" tabindex="0" hidden>
+      <div class="settings-section">
+        <label class="field">
+          <span class="field-label">Your name</span>
+          <input id="youName" class="text-input" type="text" placeholder="What the character calls you" autocomplete="off">
+        </label>
+        <label class="field">
+          <span class="field-label">Pronouns / gender</span>
+          <input id="youPronouns" class="text-input" type="text" placeholder="e.g. he/him, she/her, they/them" autocomplete="off">
+        </label>
+        <label class="field">
+          <span class="field-label">Who you are in the story</span>
+          <textarea id="youDescription" class="text-input" rows="3" placeholder="Role, look, what you want — short is fine"></textarea>
+        </label>
+        <p class="hint">Sent with every new chat so the character knows who it is talking to. In character fields, <code>{{user}}</code> becomes your name and <code>{{char}}</code> the character's.</p>
+      </div>
+    </section>
+
     <section id="worldInfoPanel" class="tab-panel" role="tabpanel" aria-labelledby="tabWorldInfo" tabindex="0" hidden>
       <div class="settings-section">
         <ul id="worldInfoList" class="worldinfo-list"></ul>
@@ -289,6 +340,10 @@
           <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="M12 5v14"/></svg>
           <span>Add entry</span>
         </button>
+        <button id="importLorebookBtn" type="button" class="btn btn-secondary btn-small btn-block">
+          <span>Import lorebook (.txt)</span>
+        </button>
+        <input id="importLorebookInput" type="file" accept=".txt,text/plain" hidden>
         <p class="hint">Saved per character name on this device. Enabled entries are sent with each message.</p>
       </div>
     </section>

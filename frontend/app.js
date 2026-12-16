@@ -289,6 +289,58 @@ bindDisplayOption("lineHeightRange", "lineHeight", (el) => parseFloat(el.value) 
 bindDisplayOption("showStatsToggle", "showStats", (el) => el.checked);
 bindDisplayOption("reduceMotionToggle", "reduceMotion", (el) => el.checked);
 
+// ------------------------------------------------------------- you profile
+
+const YOU_KEY = "rpchat.you.v1";
+const REMINDERS_KEY = "rpchat.reminders.v1";
+const AVATARS_KEY = "rpchat.avatars.v1";
+const youPrefs = Object.assign(
+  { name: "", pronouns: "", description: "" },
+  readStorage(YOU_KEY, {}),
+);
+
+function saveYouPrefs() {
+  writeStorage(YOU_KEY, youPrefs);
+}
+
+function applyYouPrefs() {
+  $("youName").value = youPrefs.name || "";
+  $("youPronouns").value = youPrefs.pronouns || "";
+  $("youDescription").value = youPrefs.description || "";
+}
+
+[
+  ["youName", "name"],
+  ["youPronouns", "pronouns"],
+  ["youDescription", "description"],
+].forEach(([id, key]) => {
+  $(id).addEventListener("input", (e) => {
+    youPrefs[key] = e.target.value;
+    saveYouPrefs();
+  });
+});
+applyYouPrefs();
+
+function substituteTemplates(text) {
+  const charNow = charName.value.trim() || "the character";
+  const userName = (youPrefs.name || "").trim() || "you";
+  return String(text || "")
+    .replace(/\{\{\s*char\s*\}\}/gi, charNow)
+    .replace(/\{\{\s*user\s*\}\}/gi, userName);
+}
+
+function userIdentityLine() {
+  const name = (youPrefs.name || "").trim();
+  const pronouns = (youPrefs.pronouns || "").trim();
+  const desc = (youPrefs.description || "").trim();
+  if (!name && !pronouns && !desc) return "";
+  const head = name
+    ? "The person you are talking to is " + name
+    : "The person you are talking to is the user";
+  const pron = pronouns ? " (" + pronouns + ")" : "";
+  return head + pron + (desc ? ". " + desc : ".");
+}
+
 function scrollTranscript(force) {
   if (!displayPrefs.autoScroll) return;
   const distance =
@@ -431,7 +483,20 @@ function syncBanner() {
   bannerName.title = name || "";
   const setting = charSetting.value.trim();
   bannerSetting.textContent = setting || "No setting written yet";
-  bannerMonogram.textContent = initials(name);
+  const avatars = readStorage(AVATARS_KEY, {});
+  const avatar = avatars[name] || "";
+  bannerMonogram.replaceChildren();
+  if (avatar) {
+    const img = document.createElement("img");
+    img.alt = "";
+    img.src = avatar;
+    img.addEventListener("error", () => {
+      bannerMonogram.textContent = initials(name);
+    });
+    bannerMonogram.append(img);
+  } else {
+    bannerMonogram.textContent = initials(name);
+  }
 }
 
 function currentCharacterObject() {
@@ -446,11 +511,32 @@ function currentCharacterObject() {
 }
 
 function characterPayload() {
+  const identity = userIdentityLine();
+  const reminder = ($("charReminder")?.value || "").trim();
+  const style = $("writingStyle")?.value || "roleplay";
+  const styleLine =
+    {
+      roleplay: "",
+      literary:
+        "Write in literary prose: precise word choice, controlled rhythm, no filler.",
+      cinematic:
+        "Write cinematically: strong staging, brief punchy sentences, show only what matters.",
+      terse:
+        "Keep replies terse: short sentences, minimal narration, dialogue-forward.",
+    }[style] || "";
+  const persona = [
+    substituteTemplates(charPersona.value),
+    identity,
+    styleLine,
+    reminder ? "Reminder for every reply: " + reminder : "",
+  ]
+    .filter(Boolean)
+    .join("\n\n");
   return {
-    name: charName.value,
-    persona: charPersona.value,
-    setting: charSetting.value,
-    first_message: charFirstMessage.value,
+    name: substituteTemplates(charName.value),
+    persona,
+    setting: substituteTemplates(charSetting.value),
+    first_message: substituteTemplates(charFirstMessage.value),
   };
 }
 
@@ -460,6 +546,9 @@ function applyCharacter(entry) {
   charPersona.value = entry.persona || "";
   charSetting.value = entry.setting || "";
   charFirstMessage.value = entry.first_message || "";
+  const key = charName.value.trim();
+  $("charReminder").value = key ? readStorage(REMINDERS_KEY, {})[key] || "" : "";
+  $("charAvatarUrl").value = key ? readStorage(AVATARS_KEY, {})[key] || "" : "";
   currentCharacterId = entry.id || null;
   syncBanner();
   renderRoster();
@@ -768,7 +857,7 @@ function collectWorldInfo() {
     .filter((e) => e.enabled && e.content && e.content.trim())
     .map((e) => ({
       keys: e.keys.slice(),
-      content: e.content,
+      content: substituteTemplates(e.content),
       enabled: true,
     }));
 }
@@ -850,13 +939,35 @@ function addMessage(roleLabel, text, isUser) {
 
 function renderGreeting() {
   transcript.querySelectorAll(".greeting").forEach((el) => el.remove());
-  const first = charFirstMessage.value.trim();
+  const first = substituteTemplates(charFirstMessage.value).trim();
   if (!first || realMessages().length) return;
   const label = charName.value.trim() || "Assistant";
-  const refs = buildMessage(label, first, false);
-  refs.root.classList.add("greeting");
-  refs.root.removeAttribute("data-msg-index");
-  transcript.append(refs.root);
+  // Scripted openings: [AI]: / [USER]: lines render as alternating bubbles.
+  const parts = [];
+  const marker = /^\[(ai|user)\]\s*:?\s*/i;
+  let current = null;
+  for (const line of first.split(/\r?\n/)) {
+    const m = line.match(marker);
+    if (m) {
+      current = { who: m[1].toLowerCase(), lines: [line.slice(m[0].length)] };
+      parts.push(current);
+    } else if (current) {
+      current.lines.push(line);
+    } else {
+      current = { who: "ai", lines: [line] };
+      parts.push(current);
+    }
+  }
+  const scripted = parts.length > 1;
+  for (const part of scripted ? parts : [{ who: "ai", lines: first.split(/\r?\n/) }]) {
+    const text = part.lines.join("\n").trim();
+    if (!text) continue;
+    const isUser = part.who === "user";
+    const refs = buildMessage(isUser ? "You" : label, text, isUser);
+    refs.root.classList.add("greeting");
+    refs.root.removeAttribute("data-msg-index");
+    transcript.append(refs.root);
+  }
 }
 
 function addStatsNote(main, text) {
@@ -1100,7 +1211,7 @@ async function streamReply(url, payload, refs) {
   } catch (err) {
     if (stoppedByUser || (err && err.name === "AbortError")) {
       showError(
-        "Stopped in this tab — the reply may still finish on the server and will be in the history",
+        "Stopped — the server cancels generation when this tab disconnects",
       );
       addStatsNote(refs.main, "stream closed");
     } else {
@@ -1406,10 +1517,19 @@ function firstField(obj, names) {
 }
 
 function characterFromImported(data) {
-  const src =
+  let src =
     data && typeof data.character === "object" && data.character
       ? data.character
       : data;
+  if (
+    src &&
+    typeof src === "object" &&
+    src.data &&
+    typeof src.data === "object" &&
+    (src.spec != null || src.name == null)
+  ) {
+    src = src.data; // chara_card_v2 wraps the card in `data`
+  }
   if (!src || typeof src !== "object") return null;
   return {
     id: src.id || null,
@@ -1458,7 +1578,24 @@ $("importChatInput").addEventListener("change", async (event) => {
   event.target.value = "";
   if (!file) return;
   try {
-    const data = await readJsonFile(file);
+    const text = await file.text();
+    let data;
+    if (/\.jsonl$/i.test(file.name || "")) {
+      // TavernAI-style chat log: one JSON message per line.
+      const messages = text
+        .split(/\r?\n/)
+        .filter((l) => l.trim())
+        .map((line) => {
+          const m = JSON.parse(line);
+          return {
+            role: m.is_user ? "user" : "assistant",
+            content: String(m.mes != null ? m.mes : m.content || ""),
+          };
+        });
+      data = { messages };
+    } else {
+      data = JSON.parse(text);
+    }
     const entry = characterFromImported(data) || {
       name: "",
       persona: "",
@@ -1671,3 +1808,63 @@ function syncImproveGate() {
 }
 $("characterSteer").addEventListener("input", syncImproveGate);
 syncImproveGate();
+
+// ------------------------------- character extras (reminder, avatar, style)
+
+$("charReminder").addEventListener("input", (e) => {
+  const key = charName.value.trim();
+  if (!key) return;
+  const map = readStorage(REMINDERS_KEY, {});
+  map[key] = e.target.value;
+  writeStorage(REMINDERS_KEY, map);
+});
+
+$("charAvatarUrl").addEventListener("input", (e) => {
+  const key = charName.value.trim();
+  if (!key) return;
+  const map = readStorage(AVATARS_KEY, {});
+  map[key] = e.target.value.trim();
+  writeStorage(AVATARS_KEY, map);
+  syncBanner();
+});
+
+// Reply length is a friendly face for max tokens (roughly 110 tokens a paragraph).
+$("replyLength").addEventListener("change", (e) => {
+  const n = parseInt(e.target.value, 10) || 0;
+  if (n > 0) $("maxTokens").value = String(n * 110);
+});
+
+// Lorebook import: one fact per line; keys guessed from the line, entries
+// start disabled so an import never silently changes the prompt.
+$("importLorebookBtn").addEventListener("click", () => pickFile("importLorebookInput"));
+$("importLorebookInput").addEventListener("change", async (event) => {
+  const file = event.target.files && event.target.files[0];
+  event.target.value = "";
+  if (!file) return;
+  const text = await file.text();
+  const lines = text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  for (const line of lines) {
+    const words = Array.from(
+      new Set((line.toLowerCase().match(/[a-z][a-z'-]{3,}/g) || []).slice(0, 6)),
+    ).slice(0, 2);
+    worldInfoEntries.push({ keys: words, content: line, enabled: false });
+  }
+  persistWorldInfo();
+  renderWorldInfo();
+});
+
+// Quick insert chips above the composer.
+document.querySelectorAll(".composer-shortcuts .chip").forEach((chip) => {
+  chip.addEventListener("click", () => {
+    const text = chip.dataset.insert || "";
+    const start = messageInput.selectionStart ?? messageInput.value.length;
+    const end = messageInput.selectionEnd ?? start;
+    messageInput.value =
+      messageInput.value.slice(0, start) + text + messageInput.value.slice(end);
+    messageInput.focus();
+    messageInput.selectionStart = messageInput.selectionEnd = start + text.length;
+  });
+});
