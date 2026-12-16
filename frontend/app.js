@@ -528,6 +528,10 @@ function characterPayload() {
     substituteTemplates(charPersona.value),
     identity,
     styleLine,
+    (() => {
+      const n = parseInt($("replyLength")?.value || "0", 10) || 0;
+      return n > 0 ? "Keep each reply to about " + n + " paragraph(s)." : "";
+    })(),
     reminder ? "Reminder for every reply: " + reminder : "",
   ]
     .filter(Boolean)
