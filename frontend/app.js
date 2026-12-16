@@ -1028,7 +1028,7 @@ async function streamReply(url, payload, refs) {
   } catch (err) {
     if (stoppedByUser || (err && err.name === "AbortError")) {
       showError(
-        "Stopped in this tab — the reply may still finish on the server and will be in the history",
+        "Stopped — the server cancels generation when this tab disconnects",
       );
       addStatsNote(refs.main, "stream closed");
     } else {
