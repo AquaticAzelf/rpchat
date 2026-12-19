@@ -1765,19 +1765,59 @@ function extractJson(text) {
     else if (ch === "}") {
       depth--;
       if (depth === 0) {
-        try {
-          return JSON.parse(s.slice(start, i + 1));
-        } catch (_) {
-          return null;
+        const raw = s.slice(start, i + 1);
+        for (const candidate of [raw, repairJson(raw)]) {
+          try {
+            return JSON.parse(candidate);
+          } catch (_) {}
         }
+        return null;
       }
     }
   }
-  try {
-    return JSON.parse(s.slice(start) + "}");
-  } catch (_) {
-    return null;
+  const tail = s.slice(start);
+  for (const candidate of [tail + "}", repairJson(tail) + "}"]) {
+    try {
+      return JSON.parse(candidate);
+    } catch (_) {}
   }
+  return null;
+}
+
+function repairJson(raw) {
+  let out = raw;
+  // raw newlines/tabs inside string literals become escapes
+  let fixed = "";
+  let inString = false;
+  let esc = false;
+  for (const ch of out) {
+    if (inString) {
+      if (esc) {
+        fixed += ch;
+        esc = false;
+        continue;
+      }
+      if (ch === "\\") {
+        fixed += ch;
+        esc = true;
+        continue;
+      }
+      if (ch === '"') {
+        inString = false;
+        fixed += ch;
+        continue;
+      }
+      if (ch === "\n") fixed += "\\n";
+      else if (ch === "\r") fixed += "";
+      else if (ch === "\t") fixed += "\\t";
+      else fixed += ch;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    fixed += ch;
+  }
+  // trailing commas before closers
+  return fixed.replace(/,\s*([}\]])/g, "$1");
 }
 
 async function generateOnce(prompt, system, maxTokens) {
@@ -1851,11 +1891,28 @@ async function characterHelper(mode) {
       "Refine this roleplay character. Keep every fact. Rules: persona 120-160 words - who they are, how they speak, what they want, one contradiction, one quoted example line; setting 2-3 concrete sentences; first_message 3-5 sentences with action and dialogue. Reply with ONLY the JSON.\nDraft: " +
       JSON.stringify(card);
     const refined = extractJson(await generateOnce(refine, system, 512));
-    const c = refined || card;
-    if (c.name) $("charName").value = c.name;
-    if (c.persona) $("charPersona").value = c.persona;
-    if (c.setting) $("charSetting").value = c.setting;
-    if (c.first_message) $("charFirstMessage").value = c.first_message;
+    const merged = Object.assign({}, card, refined || {});
+    // Third pass: if the persona is still thin, expand ONLY it and keep
+    // everything else from the merged card (the "doesn't touch persona"
+    // failure this targets).
+    const words = (t) => String(t || "").split(/\s+/).filter(Boolean).length;
+    if (words(merged.persona) < 100) {
+      note.textContent = "Deepening the persona…";
+      const expand =
+        "Rewrite ONLY the persona of this roleplay character as 120-160 words: who they are, how they speak, what they want, one contradiction, one quoted example line of dialogue. Reply with ONLY the JSON {\"persona\": \"...\"}, nothing else.\nCharacter: " +
+        JSON.stringify({ name: merged.name, persona: merged.persona, setting: merged.setting });
+      const deeper = extractJson(await generateOnce(expand, system, 320));
+      if (deeper && words(deeper.persona) > words(merged.persona)) {
+        merged.persona = deeper.persona;
+      }
+    }
+    if (merged.name) $("charName").value = merged.name;
+    if (merged.persona) $("charPersona").value = merged.persona;
+    if (merged.setting) $("charSetting").value = merged.setting;
+    if (merged.first_message) $("charFirstMessage").value = merged.first_message;
+    syncBanner();
+    renderGreeting();
+    renderRoster();
     note.textContent = "Drafted and refined — review, then Save.";
   } catch (err) {
     note.textContent =
