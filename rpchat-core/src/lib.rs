@@ -1509,12 +1509,19 @@ impl<'engine> Session<'engine> {
         };
         if open_assistant {
             let full = format!("{partial_prefix}{}", run.text);
-            if let Some(last) = self.messages.last_mut() {
-                last.content = full.clone();
+            if !run.text.is_empty() {
+                if let Some(last) = self.messages.last_mut() {
+                    last.content = full.clone();
+                }
             }
             Ok((full, stats))
         } else {
-            self.messages.push(ChatMsg::assistant(run.text.clone()));
+            // A turn cancelled before the first token has an empty reply:
+            // do not commit an empty assistant message to the history
+            // (review2 minor #17).
+            if !run.text.is_empty() {
+                self.messages.push(ChatMsg::assistant(run.text.clone()));
+            }
             Ok((run.text, stats))
         }
     }

@@ -12,32 +12,50 @@
 //! - `DELETE /api/characters/{id}` -> `{ok, id}`
 //! - `GET /api/sessions` -> `{sessions:[{id,name,messages:int,updated_ms}]}`,
 //!   newest first; `messages` is a count.
-//! - `GET /api/session/{id}` -> `{id,character,messages:[{role,content}],sampler}`
-//! - `POST /api/session` `{character}` -> `{session_id}` (persisted empty session;
-//!   the character's `first_message` is stored on the card, NOT seeded as a
-//!   message — frontends render it and may re-import it via the import endpoint)
-//! - `POST /api/session/import` `{character,messages:[{role,content}]}`
-//!   -> `{session_id}` (persisted history; `system`-role entries are stripped,
-//!   the system prompt is always derived from the character card)
+//! - `GET /api/session/{id}` -> `{id,character,prompt_extras,
+//!   messages:[{role,content}],sampler}`
+//! - `POST /api/session` `{character?, prompt_extras?}` -> `{session_id}`
+//!   (persisted empty session; the character's `first_message` is stored
+//!   on the card, NOT seeded as a message — frontends render it and may
+//!   re-import it via the import endpoint)
+//! - `POST /api/session/import` `{character?, prompt_extras?,
+//!   messages:[{role,content}]}` -> `{session_id}` (persisted history;
+//!   `system`-role entries are stripped, the system prompt is always
+//!   derived from the character card + prompt_extras)
 //! - `DELETE /api/session/{id}` -> `{ok, session_id}` (also legacy
 //!   `DELETE /api/session` with a `{session_id}` body)
 //! - `POST /api/chat` `{session_id?, character?, message,
+//!   prompt_extras?{identity,style,reminder},
 //!   sampler?{temp,top_p,min_p,max_tokens,seed,repeat_penalty,repeat_last_n,
 //!   freq_penalty,present_penalty,dry_multiplier,dry_base,dry_allowed_len},
 //!   worldinfo?[{keys,content,enabled}]}` -> SSE `token{text}` /
 //!   `done{session_id,reply,stats{fed_tokens,cached_tokens,gen_tokens,
 //!   tok_per_sec,elapsed_ms}}` / `error{message,session_id}`.
 //!   An absent or unknown `session_id` auto-creates a session from
-//!   `character` (back-compat with the phase-3b flow); for a known session
-//!   the stored character wins and the request character is ignored.
+//!   `character` + `prompt_extras` (back-compat with the phase-3b flow).
+//!   For a known session a supplied `character`/`prompt_extras` that
+//!   differs from the stored one updates the stored entry (persisted) and
+//!   drops the cached core so the turn rebuilds under the new card;
+//!   otherwise the stored values win.
+//!   The server owns prompt composition: the system prompt is
+//!   `render_system_prompt(name, persona, setting)` (unchanged format)
+//!   followed by the non-empty identity/style/reminder lines, blank-line
+//!   joined (see [`compose_system_prompt`]). The frontend sends the raw
+//!   persona plus the extras, never a pre-composed persona.
 //!   World-info entries that are enabled and whose any key
 //!   substring-matches (case-insensitive) the new user message are
 //!   appended to the system prompt for THIS turn only (order preserved).
-//! - `POST /api/chat/regenerate` `{session_id, sampler?}` -> same SSE:
-//!   drop the trailing assistant message (if any) and generate a fresh reply.
-//! - `POST /api/chat/continue` `{session_id, sampler?}` -> same SSE:
-//!   `token` events carry continuation text only; `done.reply` is the
-//!   FULL assistant message (see rpchat-core `continue_reply`).
+//! - `POST /api/chat/regenerate` `{session_id, character?, prompt_extras?,
+//!   sampler?, worldinfo?}` -> same SSE: drop the trailing assistant
+//!   message (if any) and generate a fresh reply. A supplied
+//!   `character`/`prompt_extras` updates the stored session like chat, and
+//!   supplied world-info entries match the LAST USER message in the stored
+//!   history (same append rules as chat).
+//! - `POST /api/chat/continue` `{session_id, character?, prompt_extras?,
+//!   sampler?, worldinfo?}` -> same SSE: `token` events carry continuation
+//!   text only; `done.reply` is the FULL assistant message (see
+//!   rpchat-core `continue_reply`); card updates and world info behave like
+//!   regenerate.
 //! - `POST /api/chat/truncate` `{session_id, keep_messages}` ->
 //!   `{messages}` (keeps the first `keep_messages` non-system messages).
 //! - `POST /api/reset` `{session_id}` -> clears the session history and
@@ -50,19 +68,25 @@
 //!   context per call, so the whole prompt is prefilled every time), but it
 //!   takes the same generation gate as chat and a client disconnect sets
 //!   the cooperative cancel flag like the SSE path.
-//! - `POST /api/shutdown` -> `{ok:true}`: exits the server process shortly
+//! - `POST /api/shutdown` (requires header `X-Rpchat-Action: shutdown`,
+//!   400 without it) -> `{ok:true}`: exits the server process shortly
 //!   after the response flushes (launcher stop button / app shutdown).
+//!   The header requirement is CSRF hardening: a cross-origin form/fetch
+//!   cannot set a custom header without a CORS preflight, which this
+//!   server never approves.
 //! - Static frontend via `tower_http::ServeDir` (index.html at `/`).
 //!
 //! Persistence: `--data-dir DIR` (default `./app-data` relative to cwd).
 //! Characters live at `<data-dir>/characters/<id>.json`, sessions at
 //! `<data-dir>/sessions/<id>.json` as
-//! `{id,character,messages,sampler,updated_ms}`. Every mutation (create,
-//! import, chat/regenerate/continue completion, truncate, reset, delete)
-//! rewrites the file atomically (tmp + rename). All files are loaded into
+//! `{id,character,prompt_extras,messages,sampler,updated_ms}`. Every
+//! mutation (create, import, chat/regenerate/continue completion, card
+//! update, truncate, reset, delete) rewrites the file atomically
+//! (tmp + rename). All files are loaded into
 //! memory at startup; unreadable files are skipped with a warning, not
 //! fatal. The server is the source of truth for history:
-//! `SessionEntry { character, history, sampler, updated_ms, core }` and
+//! `SessionEntry { character, prompt_extras, history, sampler,
+//! updated_ms, core }` and
 //! the core `Session` (KV cache) is rebuilt lazily on first generation —
 //! `reset` + feed-only replay (`Session::load_history`) — and then kept
 //! in sync (history is re-derived from the core session after each turn).
@@ -120,7 +144,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::{Path as AxumPath, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -491,6 +515,22 @@ struct CharacterCard {
     first_message: String,
 }
 
+/// Extra system-prompt lines the frontend sends separately from the card so
+/// the server can compose the prompt once (and never accumulate duplicates
+/// in the stored persona). Stored per session alongside the character.
+/// All fields default to empty; the request wrapper is `Option` so an
+/// omitted `prompt_extras` leaves the stored value untouched while an
+/// explicit empty object clears it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct PromptExtras {
+    #[serde(default)]
+    identity: String,
+    #[serde(default)]
+    style: String,
+    #[serde(default)]
+    reminder: String,
+}
+
 /// One persisted/displayed chat message. The system message is never
 /// stored here; it is derived from the character card per turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -610,6 +650,8 @@ struct StoredSession {
     #[serde(default)]
     character: CharacterCard,
     #[serde(default)]
+    prompt_extras: PromptExtras,
+    #[serde(default)]
     messages: Vec<StoredMessage>,
     #[serde(default)]
     sampler: SamplerWire,
@@ -619,15 +661,17 @@ struct StoredSession {
 
 // ---------------------------------------------------------------- session state
 
-/// Server-side session: history + character are the persisted truth,
-/// `core` is the lazily rebuilt KV/session cache (None until the first
-/// generation after startup/import/create, after reset, or after the
-/// LRU-1 policy evicted it for another session), `last_kv_save_ms` is
-/// the last time this session's KV blob was written (0 = never; the
-/// save itself is debounced, see [`kv_save_due`]).
+/// Server-side session: history + character + prompt extras are the
+/// persisted truth, `core` is the lazily rebuilt KV/session cache (None
+/// until the first generation after startup/import/create, after reset,
+/// after a mid-session card edit, or after the LRU-1 policy evicted it for
+/// another session), `last_kv_save_ms` is the last time this session's KV
+/// blob was written (0 = never; the save itself is debounced, see
+/// [`kv_save_due`]).
 struct SessionEntry {
     id: String,
     character: CharacterCard,
+    prompt_extras: PromptExtras,
     history: Vec<StoredMessage>,
     sampler: SamplerWire,
     updated_ms: u64,
@@ -694,6 +738,79 @@ fn render_system_prompt(name: &str, persona: &str, setting: &str) -> String {
         out.push_str(&format!("Setting: {setting}"));
     }
     out
+}
+
+/// Non-empty identity/style/reminder lines as one blank-line-joined block.
+fn render_prompt_extras(extras: &PromptExtras) -> String {
+    [&extras.identity, &extras.style, &extras.reminder]
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// Full session system prompt: the card part exactly as
+/// [`render_system_prompt`] (so a session without extras keeps the old
+/// bytes and cached prefixes stay stable), then the extras block.
+fn compose_system_prompt(
+    name: &str,
+    persona: &str,
+    setting: &str,
+    extras: &PromptExtras,
+) -> String {
+    let base = render_system_prompt(name, persona, setting);
+    let extra = render_prompt_extras(extras);
+    if extra.is_empty() {
+        base
+    } else if base.is_empty() {
+        extra
+    } else {
+        format!("{base}\n\n{extra}")
+    }
+}
+
+/// Whether a supplied card changes the stored presentation fields. `id` is
+/// deliberately not compared: a session keeps the id it was created with.
+fn character_presentation_differs(stored: &CharacterCard, new: &CharacterCard) -> bool {
+    stored.name != new.name
+        || stored.persona != new.persona
+        || stored.setting != new.setting
+        || stored.first_message != new.first_message
+}
+
+/// Apply a mid-session card/extras edit (review2 Important #3): update the
+/// stored presentation fields and drop the cached core when anything
+/// changed, so the next use rebuilds the system prompt under the new card.
+/// Returns true when it changed something (the caller persists the entry).
+/// Generic over the core slot so the drop is unit-testable without a model.
+fn apply_presentation_update<T>(
+    character: &mut CharacterCard,
+    extras: &mut PromptExtras,
+    core: &mut Option<T>,
+    new_character: Option<&CharacterCard>,
+    new_extras: Option<&PromptExtras>,
+) -> bool {
+    let mut changed = false;
+    if let Some(new) = new_character {
+        if character_presentation_differs(character, new) {
+            character.name = new.name.clone();
+            character.persona = new.persona.clone();
+            character.setting = new.setting.clone();
+            character.first_message = new.first_message.clone();
+            changed = true;
+        }
+    }
+    if let Some(new) = new_extras {
+        if extras != new {
+            *extras = new.clone();
+            changed = true;
+        }
+    }
+    if changed {
+        *core = None;
+    }
+    changed
 }
 
 /// Display name for the sessions list: the character name, or
@@ -1021,6 +1138,7 @@ fn persist_session(data_dir: &Path, entry: &SessionEntry) -> Result<(), String> 
     let stored = StoredSession {
         id: entry.id.clone(),
         character: entry.character.clone(),
+        prompt_extras: entry.prompt_extras.clone(),
         messages: entry.history.clone(),
         sampler: entry.sampler.clone(),
         updated_ms: entry.updated_ms,
@@ -1104,6 +1222,7 @@ fn load_sessions(dir: &Path) -> HashMap<String, SessionEntry> {
                     SessionEntry {
                         id,
                         character: stored.character,
+                        prompt_extras: stored.prompt_extras,
                         history: stored.messages,
                         sampler: stored.sampler,
                         updated_ms: stored.updated_ms,
@@ -1154,6 +1273,17 @@ fn matched_worldinfo_texts(entries: &[WorldInfoInput], message: &str) -> Vec<Str
         .map(|e| e.content.trim().to_string())
         .filter(|c| !c.is_empty())
         .collect()
+}
+
+/// Content of the last user message in a stored history, if any. Anchor
+/// for world-info matching on regenerate/continue: the new user message is
+/// not in history yet on chat, which matches against the request text.
+fn last_user_message(history: &[StoredMessage]) -> Option<&str> {
+    history
+        .iter()
+        .rev()
+        .find(|m| m.role == "user")
+        .map(|m| m.content.as_str())
 }
 
 /// Append matched world-info texts to the base system prompt for one
@@ -1268,6 +1398,8 @@ struct ChatRequest {
     session_id: Option<String>,
     #[serde(default)]
     character: Option<CharacterCard>,
+    #[serde(default)]
+    prompt_extras: Option<PromptExtras>,
     message: String,
     #[serde(default)]
     sampler: Option<SamplerInput>,
@@ -1279,7 +1411,13 @@ struct ChatRequest {
 struct GenActionRequest {
     session_id: String,
     #[serde(default)]
+    character: Option<CharacterCard>,
+    #[serde(default)]
+    prompt_extras: Option<PromptExtras>,
+    #[serde(default)]
     sampler: Option<SamplerInput>,
+    #[serde(default)]
+    worldinfo: Option<Vec<WorldInfoInput>>,
 }
 
 /// `POST /api/generate`: stateless one-shot generation for the creator
@@ -1316,12 +1454,16 @@ struct UpsertCharacterRequest {
 struct CreateSessionRequest {
     #[serde(default)]
     character: Option<CharacterCard>,
+    #[serde(default)]
+    prompt_extras: Option<PromptExtras>,
 }
 
 #[derive(Debug, Deserialize)]
 struct ImportSessionRequest {
     #[serde(default)]
     character: Option<CharacterCard>,
+    #[serde(default)]
+    prompt_extras: Option<PromptExtras>,
     #[serde(default)]
     messages: Vec<StoredMessage>,
 }
@@ -1366,14 +1508,39 @@ fn event_to_sse(ev: GenEvent) -> Event {
 
 // ------------------------------------------------------------ generation plumbing
 
+/// Card/extras supplied with a generation request. For an existing session
+/// they are a mid-session edit (review2 Important #3); for a new chat
+/// session they seed the entry.
+#[derive(Debug, Clone, Default)]
+struct CardUpdate {
+    character: Option<CharacterCard>,
+    prompt_extras: Option<PromptExtras>,
+}
+
 enum GenKind {
     Chat {
-        character_for_new: Option<CharacterCard>,
+        update: CardUpdate,
         message: String,
         worldinfo_texts: Vec<String>,
     },
-    Regenerate,
-    Continue,
+    Regenerate {
+        update: CardUpdate,
+        worldinfo: Option<Vec<WorldInfoInput>>,
+    },
+    Continue {
+        update: CardUpdate,
+        worldinfo: Option<Vec<WorldInfoInput>>,
+    },
+}
+
+impl GenKind {
+    fn update(&self) -> &CardUpdate {
+        match self {
+            GenKind::Chat { update, .. }
+            | GenKind::Regenerate { update, .. }
+            | GenKind::Continue { update, .. } => update,
+        }
+    }
 }
 
 /// Lazily create the core session for an entry and feed-only replay its
@@ -1392,10 +1559,11 @@ fn ensure_core(
     if entry.core.is_some() {
         return Ok(());
     }
-    let base = render_system_prompt(
+    let base = compose_system_prompt(
         &entry.character.name,
         &entry.character.persona,
         &entry.character.setting,
+        &entry.prompt_extras,
     );
     let system = if base.is_empty() { None } else { Some(base) };
     let mut session = engine
@@ -1455,18 +1623,17 @@ fn run_generation(
         let entry = match map.remove(session_id) {
             Some(e) => e,
             None => match &kind {
-                GenKind::Chat {
-                    character_for_new, ..
-                } => SessionEntry {
+                GenKind::Chat { update, .. } => SessionEntry {
                     id: session_id.to_string(),
-                    character: character_for_new.clone().unwrap_or_default(),
+                    character: update.character.clone().unwrap_or_default(),
+                    prompt_extras: update.prompt_extras.clone().unwrap_or_default(),
                     history: Vec::new(),
                     sampler: SamplerWire::default(),
                     updated_ms: now_millis(),
                     core: None,
                     last_kv_save_ms: 0,
                 },
-                GenKind::Regenerate | GenKind::Continue => {
+                GenKind::Regenerate { .. } | GenKind::Continue { .. } => {
                     return Err("unknown session_id".to_string())
                 }
             },
@@ -1480,13 +1647,48 @@ fn run_generation(
         entry
     };
 
+    // Mid-session card/extras edits (review2 Important #3): update the
+    // stored presentation and drop the cached core so this turn rebuilds
+    // the prompt under the new card. Persist right away so a later turn
+    // failure cannot lose the edit. A just-created entry already carries
+    // the request values, so this is a no-op for it.
+    let update = kind.update().clone();
+    if apply_presentation_update(
+        &mut entry.character,
+        &mut entry.prompt_extras,
+        &mut entry.core,
+        update.character.as_ref(),
+        update.prompt_extras.as_ref(),
+    ) {
+        entry.updated_ms = now_millis();
+        if let Err(e) = persist_session(&data_dir, &entry) {
+            eprintln!("warning: persist session {}: {e}", entry.id);
+        }
+    }
+
     let result = (|| -> Result<(String, GenStats), String> {
         ensure_core(engine, &data_dir, &mut entry)?;
-        let base = render_system_prompt(
+        let base = compose_system_prompt(
             &entry.character.name,
             &entry.character.persona,
             &entry.character.setting,
+            &entry.prompt_extras,
         );
+        // Regenerate/continue match world info against the last user
+        // message already in the stored history (chat matches the new
+        // message, which is not in history yet).
+        let action_worldinfo_texts = match &kind {
+            GenKind::Regenerate { worldinfo, .. } | GenKind::Continue { worldinfo, .. } => {
+                match worldinfo {
+                    Some(entries) => matched_worldinfo_texts(
+                        entries,
+                        last_user_message(&entry.history).unwrap_or(""),
+                    ),
+                    None => Vec::new(),
+                }
+            }
+            GenKind::Chat { .. } => Vec::new(),
+        };
         let sampler = resolve_sampler(sampler_input.as_ref(), &entry.sampler);
         let mut core = entry.core.take().expect("ensure_core populated core");
         // Cooperative stop: the token callback sets this flag when the SSE
@@ -1518,18 +1720,24 @@ fn run_generation(
                     &mut on_piece,
                 )
             }
-            GenKind::Regenerate => core.regenerate_reply_with_system(
-                Some(&base),
-                &sampler,
-                cancel_flag,
-                &mut on_piece,
-            ),
-            GenKind::Continue => core.continue_reply_with_system(
-                Some(&base),
-                &sampler,
-                cancel_flag,
-                &mut on_piece,
-            ),
+            GenKind::Regenerate { .. } => {
+                let full_system = system_with_worldinfo(&base, &action_worldinfo_texts);
+                core.regenerate_reply_with_system(
+                    Some(&full_system),
+                    &sampler,
+                    cancel_flag,
+                    &mut on_piece,
+                )
+            }
+            GenKind::Continue { .. } => {
+                let full_system = system_with_worldinfo(&base, &action_worldinfo_texts);
+                core.continue_reply_with_system(
+                    Some(&full_system),
+                    &sampler,
+                    cancel_flag,
+                    &mut on_piece,
+                )
+            }
         };
         entry.history = history_from_core(&core);
         if result.is_ok() {
@@ -1767,6 +1975,7 @@ async fn get_session(
         Some(entry) => Ok(Json(json!({
             "id": entry.id,
             "character": entry.character,
+            "prompt_extras": entry.prompt_extras,
             "messages": messages_json(&entry.history),
             "sampler": entry.sampler,
         }))),
@@ -1778,12 +1987,14 @@ fn create_entry(
     state: &AppState,
     mut map: MutexGuard<'_, HashMap<String, SessionEntry>>,
     character: CharacterCard,
+    prompt_extras: PromptExtras,
     history: Vec<StoredMessage>,
 ) -> Result<String, (StatusCode, Json<Value>)> {
     let id = fresh_session_id(&state.id_counter, &map);
     let mut entry = SessionEntry {
         id: id.clone(),
         character,
+        prompt_extras,
         history,
         sampler: SamplerWire::default(),
         updated_ms: now_millis(),
@@ -1813,6 +2024,7 @@ async fn create_session(
         &state,
         map,
         req.character.unwrap_or_default(),
+        req.prompt_extras.unwrap_or_default(),
         Vec::new(),
     )?;
     Ok(Json(json!({ "session_id": session_id })))
@@ -1827,6 +2039,7 @@ async fn import_session(
         &state,
         map,
         req.character.unwrap_or_default(),
+        req.prompt_extras.unwrap_or_default(),
         req.messages,
     )?;
     Ok(Json(json!({ "session_id": session_id })))
@@ -1887,7 +2100,10 @@ async fn chat(
         &req.message,
     );
     let kind_message = req.message;
-    let kind_character = req.character;
+    let kind_update = CardUpdate {
+        character: req.character,
+        prompt_extras: req.prompt_extras,
+    };
     let sampler_input = req.sampler;
     let engine = state
         .engine
@@ -1903,7 +2119,7 @@ async fn chat(
             data_dir,
             &sid_for_work,
             GenKind::Chat {
-                character_for_new: kind_character,
+                update: kind_update,
                 message: kind_message,
                 worldinfo_texts,
             },
@@ -1915,10 +2131,17 @@ async fn chat(
     Ok(sse)
 }
 
+/// Which generation action a [`GenActionRequest`] drives.
+#[derive(Debug, Clone, Copy)]
+enum GenAction {
+    Regenerate,
+    Continue,
+}
+
 async fn gen_action(
     state: AppState,
     req: GenActionRequest,
-    kind: GenKind,
+    action: GenAction,
 ) -> Result<impl axum::response::IntoResponse, (StatusCode, Json<Value>)> {
     let session_id = req.session_id.trim().to_string();
     if session_id.is_empty() {
@@ -1932,8 +2155,22 @@ async fn gen_action(
     let data_dir = state.data_dir.clone();
     let kv_save_debounce_ms = state.kv_save_debounce_ms;
     let sampler_input = req.sampler;
+    let update = CardUpdate {
+        character: req.character,
+        prompt_extras: req.prompt_extras,
+    };
+    let kind = match action {
+        GenAction::Regenerate => GenKind::Regenerate {
+            update,
+            worldinfo: req.worldinfo,
+        },
+        GenAction::Continue => GenKind::Continue {
+            update,
+            worldinfo: req.worldinfo,
+        },
+    };
     let sid_for_work = session_id.clone();
-    if matches!(&kind, GenKind::Regenerate) {
+    if matches!(&kind, GenKind::Regenerate { .. }) {
         // The regenerated reply replaces the trailing one: any persisted KV
         // prefix for it is stale (E3 invalidation).
         remove_kv_state(&data_dir, &session_id);
@@ -1957,14 +2194,52 @@ async fn regenerate(
     State(state): State<AppState>,
     Json(req): Json<GenActionRequest>,
 ) -> Result<impl axum::response::IntoResponse, (StatusCode, Json<Value>)> {
-    gen_action(state, req, GenKind::Regenerate).await
+    gen_action(state, req, GenAction::Regenerate).await
 }
 
 async fn continue_chat(
     State(state): State<AppState>,
     Json(req): Json<GenActionRequest>,
 ) -> Result<impl axum::response::IntoResponse, (StatusCode, Json<Value>)> {
-    gen_action(state, req, GenKind::Continue).await
+    gen_action(state, req, GenAction::Continue).await
+}
+
+/// Reinserts a session entry into the map if it is dropped while still
+/// holding it (review2 Important #4). Truncate removes the entry across
+/// awaits (the gate + the blocking KV replay); if the client disconnects,
+/// axum drops the handler future at an await point and the entry would
+/// vanish from the map (404s until restart) even though its file is
+/// intact. The normal path calls [`Self::take`] and reinserts explicitly,
+/// which disarms the guard.
+struct ReinsertOnDrop {
+    sessions: Sessions,
+    entry: Option<SessionEntry>,
+}
+
+impl ReinsertOnDrop {
+    fn new(sessions: Sessions, entry: SessionEntry) -> Self {
+        Self {
+            sessions,
+            entry: Some(entry),
+        }
+    }
+
+    fn entry(&mut self) -> &mut SessionEntry {
+        self.entry.as_mut().expect("guard entry present until drop")
+    }
+
+    /// Disarm the guard: the caller now owns the entry (and reinserts it).
+    fn take(&mut self) -> SessionEntry {
+        self.entry.take().expect("guard entry present until drop")
+    }
+}
+
+impl Drop for ReinsertOnDrop {
+    fn drop(&mut self) {
+        if let Some(entry) = self.entry.take() {
+            lock_sessions(&self.sessions).insert(entry.id.clone(), entry);
+        }
+    }
 }
 
 /// Clamp a requested keep count to the stored history and apply it.
@@ -2000,20 +2275,24 @@ async fn truncate_chat(
     // Same discipline as generation: take the entry out of the map, then
     // run the CPU-bound KV replay on the blocking pool under the
     // generation gate. Holding the sessions mutex through the replay (or
-    // racing a decode) would stall every other request.
-    let mut entry = {
+    // racing a decode) would stall every other request. The guard puts the
+    // entry back if this future is dropped mid-await (client disconnect).
+    let mut guard = {
         let mut map = lock_sessions(&state.sessions);
         match map.remove(&session_id) {
-            Some(e) => e,
+            Some(e) => ReinsertOnDrop::new(state.sessions.clone(), e),
             None => return Err(err_response(StatusCode::NOT_FOUND, "unknown session_id")),
         }
     };
-    let keep = truncate_history(&mut entry, req.keep_messages);
-    let core = entry.core.take();
-    let id = entry.id.clone();
+    // Clamp only; the history is truncated after the awaits so an early
+    // drop leaves the stored history untouched (the core may be gone, the
+    // next turn rebuilds it).
+    let keep = req.keep_messages.min(guard.entry().history.len());
     let gate = state.gate.clone();
     let joined = {
         let _gate = gate.lock().await;
+        let core = guard.entry().core.take();
+        let id = guard.entry().id.clone();
         tokio::task::spawn_blocking(move || {
             let mut core = core;
             let mut failed = false;
@@ -2030,6 +2309,9 @@ async fn truncate_chat(
         })
         .await
     };
+    // Normal path: disarm the guard, apply the truncation, reinsert.
+    let mut entry = guard.take();
+    truncate_history(&mut entry, keep);
     // A failed replay drops the core (the next turn retries); a panicked
     // task loses the core too but keeps the persisted history.
     entry.core = match joined {
@@ -2123,16 +2405,36 @@ async fn generate(
 
 // ---------------------------------------------------------------- main
 
-/// `POST /api/shutdown` -> `{ok:true}` then exits the process shortly after
-/// the response flushes. Backs the launcher's stop button and the app's own
+/// Header a shutdown request must carry. A cross-origin form/fetch cannot
+/// set a custom header without a CORS preflight, which this server never
+/// approves, so requiring it blocks CSRF against the unauthenticated
+/// loopback API.
+const SHUTDOWN_ACTION_HEADER: &str = "x-rpchat-action";
+
+/// `POST /api/shutdown` with `X-Rpchat-Action: shutdown` -> `{ok:true}`
+/// then exits the process shortly after the response flushes (400 without
+/// the header). Backs the launcher's stop button and the app's own
 /// shutdown control; the loopback host guard applies like every route.
-async fn shutdown() -> Json<serde_json::Value> {
+async fn shutdown(
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<Value>)> {
+    let action_ok = headers
+        .get(SHUTDOWN_ACTION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim() == "shutdown")
+        .unwrap_or(false);
+    if !action_ok {
+        return Err(err_response(
+            StatusCode::BAD_REQUEST,
+            "shutdown requires the X-Rpchat-Action: shutdown header",
+        ));
+    }
     #[cfg(not(test))]
     tokio::spawn(async {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         std::process::exit(0);
     });
-    Json(serde_json::json!({"ok": true}))
+    Ok(Json(serde_json::json!({"ok": true})))
 }
 
 /// Build the HTTP router: the API routes plus the static frontend
@@ -2432,6 +2734,34 @@ mod tests {
         app.clone().oneshot(req).await.unwrap().status()
     }
 
+    /// Empty-body request with one extra header, decoding the JSON reply.
+    async fn send_with_header(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        name: &str,
+        value: &str,
+    ) -> (StatusCode, Value) {
+        use tower::ServiceExt;
+        let req = axum::http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(name, value)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+        };
+        (status, value)
+    }
+
     #[test]
     fn note_token_send_sets_cancel_only_on_failure() {
         let flag = AtomicBool::new(false);
@@ -2489,6 +2819,7 @@ mod tests {
         let mut entry = SessionEntry {
             id: "s-1".into(),
             character: card("", "Mira"),
+            prompt_extras: PromptExtras::default(),
             history: vec![stored("user", "a"), stored("assistant", "b"), stored("user", "c")],
             sampler: SamplerWire::default(),
             updated_ms: 0,
@@ -2510,6 +2841,7 @@ mod tests {
         let mut entry = SessionEntry {
             id: id.to_string(),
             character: card("mira", "Mira"),
+            prompt_extras: PromptExtras::default(),
             history: vec![stored("user", "one"), stored("assistant", "two")],
             sampler: SamplerWire::default(),
             updated_ms: 0,
@@ -2530,6 +2862,155 @@ mod tests {
         assert_eq!(on_disk.messages.len(), 1);
         assert_eq!(on_disk.messages[0].content, "one");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn presentation_update_replaces_card_and_drops_core() {
+        let mut character = card("old-id", "Mira");
+        character.persona = "Old persona.".into();
+        character.setting = "Old setting.".into();
+        character.first_message = "Old hi.".into();
+        let mut extras = PromptExtras {
+            identity: "Old identity.".into(),
+            ..PromptExtras::default()
+        };
+        let mut core = Some(7u32);
+
+        // Same presentation fields (even with a different id): no change,
+        // the cached core survives.
+        let same = CharacterCard {
+            id: "other-id".into(),
+            ..character.clone()
+        };
+        let same_extras = extras.clone();
+        assert!(!apply_presentation_update(
+            &mut character,
+            &mut extras,
+            &mut core,
+            Some(&same),
+            Some(&same_extras)
+        ));
+        assert_eq!(core, Some(7));
+        assert_eq!(character.id, "old-id");
+
+        // A changed name/persona drops the core and updates the stored card.
+        let mut edited = character.clone();
+        edited.name = "Mira the Bold".into();
+        edited.persona = "New persona.".into();
+        assert!(apply_presentation_update(
+            &mut character,
+            &mut extras,
+            &mut core,
+            Some(&edited),
+            None
+        ));
+        assert_eq!(core, None);
+        assert_eq!(character.name, "Mira the Bold");
+        assert_eq!(character.persona, "New persona.");
+        assert_eq!(extras.identity, "Old identity."); // not supplied: kept
+
+        // Changed extras alone also drop the (rebuilt) core.
+        let mut core = Some(9u32);
+        let new_extras = PromptExtras {
+            style: "Terse.".into(),
+            ..PromptExtras::default()
+        };
+        assert!(apply_presentation_update(
+            &mut character,
+            &mut extras,
+            &mut core,
+            None,
+            Some(&new_extras)
+        ));
+        assert_eq!(core, None);
+        assert_eq!(extras, new_extras);
+
+        // Unchanged card + extras: no-op.
+        let mut core = Some(11u32);
+        assert!(!apply_presentation_update(
+            &mut character,
+            &mut extras,
+            &mut core,
+            Some(&edited),
+            Some(&new_extras)
+        ));
+        assert_eq!(core, Some(11));
+    }
+
+    #[test]
+    fn truncate_guard_reinserts_entry_on_drop() {
+        let sessions: Sessions = Arc::new(Mutex::new(HashMap::new()));
+        let entry = SessionEntry {
+            id: "s-guard".into(),
+            character: card("", "Mira"),
+            prompt_extras: PromptExtras::default(),
+            history: vec![stored("user", "a")],
+            sampler: SamplerWire::default(),
+            updated_ms: 1,
+            core: None,
+            last_kv_save_ms: 0,
+        };
+        {
+            let _guard = ReinsertOnDrop::new(sessions.clone(), entry);
+            assert!(lock_sessions(&sessions).is_empty());
+        }
+        let map = lock_sessions(&sessions);
+        assert_eq!(map.len(), 1);
+        assert_eq!(map["s-guard"].history.len(), 1);
+    }
+
+    #[test]
+    fn truncate_guard_take_disarms_reinsert() {
+        let sessions: Sessions = Arc::new(Mutex::new(HashMap::new()));
+        let entry = SessionEntry {
+            id: "s-guard".into(),
+            character: card("", "Mira"),
+            prompt_extras: PromptExtras::default(),
+            history: Vec::new(),
+            sampler: SamplerWire::default(),
+            updated_ms: 1,
+            core: None,
+            last_kv_save_ms: 0,
+        };
+        let mut guard = ReinsertOnDrop::new(sessions.clone(), entry);
+        let entry = guard.take();
+        lock_sessions(&sessions).insert(entry.id.clone(), entry);
+        drop(guard);
+        // Exactly one copy: the guard did not insert a second time.
+        assert_eq!(lock_sessions(&sessions).len(), 1);
+    }
+
+    #[test]
+    fn last_user_message_anchors_action_worldinfo() {
+        let history = vec![
+            stored("user", "first"),
+            stored("assistant", "one"),
+            stored("user", "the tavern at dusk"),
+            stored("assistant", "two"),
+        ];
+        assert_eq!(last_user_message(&history), Some("the tavern at dusk"));
+        assert_eq!(last_user_message(&[]), None);
+        assert_eq!(last_user_message(&[stored("assistant", "x")]), None);
+
+        let entries = vec![WorldInfoInput {
+            keys: vec!["tavern".into()],
+            content: "The tavern is loud.".into(),
+            enabled: true,
+        }];
+        assert_eq!(
+            matched_worldinfo_texts(&entries, last_user_message(&history).unwrap()),
+            vec!["The tavern is loud.".to_string()]
+        );
+        // An older user message is not the anchor.
+        let entries = vec![WorldInfoInput {
+            keys: vec!["first".into()],
+            content: "First lore.".into(),
+            enabled: true,
+        }];
+        assert!(
+            matched_worldinfo_texts(&entries, last_user_message(&history).unwrap())
+                .is_empty()
+        );
     }
 
     #[test]
@@ -2721,14 +3202,44 @@ mod tests {
     #[test]
     fn chat_request_deserializes_with_optional_fields() {
         let req: ChatRequest = serde_json::from_str(
-            r#"{"message":"hi","character":{"name":"Mira"},"sampler":{"temp":1.0}}"#,
+            r#"{"message":"hi","character":{"name":"Mira"},"prompt_extras":{"identity":"You are Ada."},"sampler":{"temp":1.0}}"#,
         )
         .unwrap();
         assert_eq!(req.message, "hi");
         assert_eq!(req.session_id, None);
         assert_eq!(req.character.unwrap().name, "Mira");
+        assert_eq!(req.prompt_extras.unwrap().identity, "You are Ada.");
         let req2: ChatRequest = serde_json::from_str(r#"{"message":"hi"}"#).unwrap();
         assert!(req2.character.is_none() && req2.sampler.is_none());
+        // Omitted extras stay None (stored value untouched); an explicit
+        // empty object is Some(default) (clears the stored extras).
+        assert!(req2.prompt_extras.is_none());
+        let cleared: ChatRequest =
+            serde_json::from_str(r#"{"message":"hi","prompt_extras":{}}"#).unwrap();
+        assert_eq!(cleared.prompt_extras, Some(PromptExtras::default()));
+    }
+
+    #[test]
+    fn prompt_extras_compose_after_the_stable_card_prefix() {
+        // No extras: byte-identical to the old prompt (cached prefixes).
+        assert_eq!(
+            compose_system_prompt("Mira", "Soft.", "Docks.", &PromptExtras::default()),
+            render_system_prompt("Mira", "Soft.", "Docks.")
+        );
+        let extras = PromptExtras {
+            identity: " You are Ada. ".into(),
+            style: "Terse.".into(),
+            reminder: "  ".into(),
+        };
+        assert_eq!(
+            compose_system_prompt("Mira", "Soft.", "Docks.", &extras),
+            "You are Mira.\n\nSoft.\n\nSetting: Docks.\n\nYou are Ada.\n\nTerse."
+        );
+        // Only extras present: no leading blank line.
+        assert_eq!(
+            compose_system_prompt("", "", "", &extras),
+            "You are Ada.\n\nTerse."
+        );
     }
 
     #[test]
@@ -2856,6 +3367,11 @@ mod tests {
                 setting: "S".into(),
                 first_message: "Hi.".into(),
             },
+            prompt_extras: PromptExtras {
+                identity: "You are Ada.".into(),
+                style: "Terse.".into(),
+                reminder: "Stay in character.".into(),
+            },
             messages: vec![StoredMessage {
                 role: "user".into(),
                 content: "hello".into(),
@@ -2866,16 +3382,19 @@ mod tests {
         let v = serde_json::to_value(&stored).unwrap();
         assert_eq!(v["id"], "s-1-2-3");
         assert_eq!(v["character"]["first_message"], "Hi.");
+        assert_eq!(v["prompt_extras"]["identity"], "You are Ada.");
         assert_eq!(v["messages"][0]["role"], "user");
         assert!((v["sampler"]["temp"].as_f64().unwrap() - 0.8).abs() < 1e-6);
         assert_eq!(v["updated_ms"], 42);
         let back: StoredSession = serde_json::from_value(v).unwrap();
         assert_eq!(back.id, stored.id);
         assert_eq!(back.messages, stored.messages);
+        assert_eq!(back.prompt_extras, stored.prompt_extras);
         // Missing optional fields on disk default sensibly.
         let minimal: StoredSession =
             serde_json::from_str(r#"{"id":"s-9"}"#).unwrap();
         assert_eq!(minimal.messages.len(), 0);
+        assert_eq!(minimal.prompt_extras, PromptExtras::default());
         assert_eq!(minimal.sampler.max_tokens, 256);
     }
 
@@ -2911,6 +3430,18 @@ mod tests {
             serde_json::from_str(r#"{"session_id":"s-1"}"#).unwrap();
         assert_eq!(req.session_id, "s-1");
         assert!(req.sampler.is_none());
+        assert!(req.character.is_none());
+        assert!(req.prompt_extras.is_none());
+        assert!(req.worldinfo.is_none());
+        let req: GenActionRequest = serde_json::from_str(
+            r#"{"session_id":"s-1","character":{"name":"Mira","persona":"raw"},
+                "prompt_extras":{"reminder":"stay"},
+                "worldinfo":[{"keys":["inn"],"content":"lore"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(req.character.unwrap().persona, "raw");
+        assert_eq!(req.prompt_extras.unwrap().reminder, "stay");
+        assert_eq!(req.worldinfo.unwrap()[0].content, "lore");
         let req: TruncateRequest =
             serde_json::from_str(r#"{"session_id":"s-1","keep_messages":3}"#).unwrap();
         assert_eq!(req.keep_messages, 3);
@@ -2938,9 +3469,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_shutdown_acknowledges_without_exiting_tests() {
+    async fn http_shutdown_requires_action_header() {
         let (app, dir) = test_router("shutdown");
+        // CSRF hardening: no header (or a wrong value) is a 400.
         let (status, v) = send(&app, "POST", "/api/shutdown", None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(v["error"].as_str().unwrap().contains("X-Rpchat-Action"));
+        let (status, _) =
+            send_with_header(&app, "POST", "/api/shutdown", "x-rpchat-action", "reboot").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // The expected header acknowledges without exiting under `cfg(test)`.
+        let (status, v) =
+            send_with_header(&app, "POST", "/api/shutdown", "x-rpchat-action", "shutdown").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(v["ok"], true);
         let (status, _) = send(&app, "GET", "/api/shutdown", None).await;
@@ -2992,7 +3532,10 @@ mod tests {
             &app,
             "POST",
             "/api/session",
-            Some(json!({"character": {"name": "Mira"}})),
+            Some(json!({
+                "character": {"name": "Mira"},
+                "prompt_extras": {"identity": "You are Ada.", "style": "Terse."}
+            })),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
@@ -3008,6 +3551,11 @@ mod tests {
         let (status, v) = send(&app, "GET", &format!("/api/session/{id}"), None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(v["messages"].as_array().unwrap().len(), 0);
+        // Prompt extras are part of the session view and the persisted file.
+        assert_eq!(v["prompt_extras"]["identity"], "You are Ada.");
+        let on_disk: StoredSession =
+            serde_json::from_str(&std::fs::read_to_string(session_path(&dir, &id)).unwrap()).unwrap();
+        assert_eq!(on_disk.prompt_extras.style, "Terse.");
         let (status, _) = send(&app, "GET", "/api/session/unknown", None).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         let (status, v) = send(&app, "DELETE", &format!("/api/session/{id}"), None).await;
