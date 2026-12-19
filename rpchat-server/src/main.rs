@@ -1329,6 +1329,12 @@ struct SamplerInput {
 /// rpchat-core and surfaces to the client as an SSE `error` event.
 fn sampler_from_input(input: Option<&SamplerInput>) -> SamplerParams {
     let mut sp = SamplerParams::default();
+    // Fresh entropy per request: with the fixed default seed, regenerate and
+    // continue would reproduce the same reply byte for byte.
+    sp.seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() ^ (d.as_secs() as u32).wrapping_mul(2654435761))
+        .unwrap_or(1234);
     let Some(s) = input else {
         return sp;
     };

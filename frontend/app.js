@@ -537,13 +537,13 @@ function buildPromptExtras() {
 
 function characterPayload() {
   // Raw card only - the server composes identity/style/reminder from
-  // prompt_extras, so stored personas never accumulate duplicates.
+  // prompt_extras (sent top-level with each request), so stored personas
+  // never accumulate duplicates.
   return {
     name: substituteTemplates(charName.value),
     persona: substituteTemplates(charPersona.value),
     setting: substituteTemplates(charSetting.value),
     first_message: substituteTemplates(charFirstMessage.value),
-    prompt_extras: buildPromptExtras(),
   };
 }
 
@@ -1020,7 +1020,12 @@ function attachAssistantActions(refs) {
     refs.body.textContent = "";
     const ok = await streamReply(
       "/api/chat/regenerate",
-      { session_id: sessionId, sampler: readSampler() },
+      {
+        session_id: sessionId,
+        sampler: readSampler(),
+        prompt_extras: buildPromptExtras(),
+        worldinfo: collectWorldInfo(),
+      },
       refs,
     );
     if (ok) attachAssistantActions(refs);
@@ -1035,7 +1040,12 @@ function attachAssistantActions(refs) {
     removeAssistantActions();
     const ok = await streamReply(
       "/api/chat/continue",
-      { session_id: sessionId, sampler: readSampler() },
+      {
+        session_id: sessionId,
+        sampler: readSampler(),
+        prompt_extras: buildPromptExtras(),
+        worldinfo: collectWorldInfo(),
+      },
       refs,
     );
     if (ok) attachAssistantActions(refs);
@@ -1251,6 +1261,7 @@ async function sendMessage() {
     message: userText,
     sampler: readSampler(),
     worldinfo: collectWorldInfo(),
+    prompt_extras: buildPromptExtras(),
   };
 
   const ok = await streamReply("/api/chat", payload, assistant);
