@@ -1772,3 +1772,14 @@ body.reduce-motion *::after {
   font-size: 11px;
   padding: 4px 10px;
 }
+
+/* ------------------------------- display option hooks (review fix 2026-12-20) */
+
+.msg-body {
+  font-family: var(--msg-font-family, inherit);
+  line-height: var(--msg-line-height, 1.65);
+}
+
+body.hide-stats .msg-stats {
+  display: none;
+}

@@ -384,6 +384,9 @@ function bindPair(rangeId, numberId) {
 bindPair("tempRange", "tempNumber");
 bindPair("topPRange", "topPNumber");
 bindPair("minPRange", "minPNumber");
+bindPair("repeatPenaltyRange", "repeatPenaltyNumber");
+bindPair("dryMultiplierRange", "dryMultiplierNumber");
+bindPair("dryBaseRange", "dryBaseNumber");
 
 function numberValue(id, fallback) {
   const v = parseFloat($(id).value);
@@ -510,8 +513,7 @@ function currentCharacterObject() {
   return obj;
 }
 
-function characterPayload() {
-  const identity = userIdentityLine();
+function buildPromptExtras() {
   const reminder = ($("charReminder")?.value || "").trim();
   const style = $("writingStyle")?.value || "roleplay";
   const styleLine =
@@ -524,23 +526,24 @@ function characterPayload() {
       terse:
         "Keep replies terse: short sentences, minimal narration, dialogue-forward.",
     }[style] || "";
-  const persona = [
-    substituteTemplates(charPersona.value),
-    identity,
-    styleLine,
-    (() => {
-      const n = parseInt($("replyLength")?.value || "0", 10) || 0;
-      return n > 0 ? "Keep each reply to about " + n + " paragraph(s)." : "";
-    })(),
-    reminder ? "Reminder for every reply: " + reminder : "",
-  ]
-    .filter(Boolean)
-    .join("\n\n");
+  const n = parseInt($("replyLength")?.value || "0", 10) || 0;
+  const lenLine = n > 0 ? "Keep each reply to about " + n + " paragraph(s)." : "";
+  return {
+    identity: userIdentityLine(),
+    style: [styleLine, lenLine].filter(Boolean).join(" "),
+    reminder,
+  };
+}
+
+function characterPayload() {
+  // Raw card only - the server composes identity/style/reminder from
+  // prompt_extras, so stored personas never accumulate duplicates.
   return {
     name: substituteTemplates(charName.value),
-    persona,
+    persona: substituteTemplates(charPersona.value),
     setting: substituteTemplates(charSetting.value),
     first_message: substituteTemplates(charFirstMessage.value),
+    prompt_extras: buildPromptExtras(),
   };
 }
 

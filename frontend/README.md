@@ -1,7 +1,7 @@
-# rpchat - metro typographic tiles
+# rpchat frontend
 
-A self-contained rpchat frontend variant. Same app, same features, same
-endpoints - a different visual world.
+Vanilla HTML/CSS/JS, no build step, no external network assets. Served by
+`rpchat-server` (see `app/rpchat-server/src/main.rs` for the API).
 
 ## World
 
@@ -25,17 +25,20 @@ context meter, last-reply rate, selected settings tab.
 
 | Token | Value | Role |
 | --- | --- | --- |
-| `--ground` | `#0b0b0d` | page ground, near-black |
-| `--tile` | `#16161a` | flat tile surface |
-| `--tile-2` | `#1d1d22` | hover / raised tile |
-| `--line` | `#2a2a30` | hairline rules |
-| `--paper` | `#f1eee6` | inverse sign panel (user messages, banner bullet) |
+| `--ground` | `#131316` | page ground |
+| `--tile` | `#1f2025` | flat tile surface |
+| `--tile-2` | `#26272d` | hover / raised tile |
+| `--line` | `#34353c` | hairline rules |
+| `--paper` | `#f1eee6` | inverse sign panel (user messages) |
 | `--ink` | `#0b0b0d` | type on paper and accent |
 | `--text` | `#f1eee6` | primary type |
 | `--text-2` | `#b8b5ad` | secondary type |
-| `--text-3` | `#8c8982` | muted type, still >=4.5:1 on ground |
-| `--accent` | `#ff5a1f` | the one accent: every live state |
+| `--text-3` | `#8c8982` | muted type |
+| `--accent` | `#ff5a1f` | the one accent: every live state (8 themes in Display tab) |
 | `--accent-ink` | `#160a04` | type on the accent tile |
+
+Accent themes (Display -> Theme): orange (default), cyan, lime, magenta,
+violet, blue, teal, gold - each swaps `--accent*` only.
 
 Semantic colours (`--ok`, `--warn`, `--err`) appear only where they carry
 meaning (health dot, error line), never as decoration.
@@ -43,15 +46,29 @@ meaning (health dot, error line), never as decoration.
 Type: Bahnschrift (DIN transit lettering) for display, Segoe UI for the
 interface, system mono for data. System fonts only - no network assets.
 
+## Features
+
+Chats as save-slot tiles (load/delete), character roster CRUD, first-message
+greeting, streaming replies with per-reply stats, regenerate / continue /
+edit-and-truncate actions, sampler controls + presets + advanced knobs
+(repeat penalty, DRY), world-info entries per character (with .txt import),
+"You" profile (name/pronouns/description injected into new chats,
+`{{user}}`/`{{char}}` templates), writing-style presets, reply length,
+reminder + avatar per character, character Generate/Improve helper, export
+chat JSON/TXT, import character (incl. chara_card_v2) and chat (incl.
+TavernAI jsonl), density / font size / chat font / line height / stats /
+reduce-motion / auto-scroll toggles, context meter, keyboard shortcuts, Data
+management tab, and a topbar shutdown button.
+
 ## File map
 
-- `index.html` - the app shell and tabbed settings modal, ids unchanged from
-  `app/frontend/index.html`; only the app mark and the empty-state diagram are
-  redrawn as transit-line SVG.
-- `style.css` - the whole metro design system: tokens, tiles, cropped
-  headlines, message panels, composer, settings modal, density and compact
-  layouts.
-- `app.js` - identical to `app/frontend/app.js`; no id or behaviour changes.
+- `index.html` - the app shell and tabbed settings modal (Sampler, Character,
+  You, World info, Display, Presets, Data).
+- `style.css` - the whole design system: tokens, tiles, cropped headlines,
+  message panels, composer, settings modal, density and compact layouts,
+  accent themes.
+- `app.js` - the app logic: API client, SSE streaming, session/character
+  management, settings wiring.
 - `README.md` - this file.
 
 ## Run
