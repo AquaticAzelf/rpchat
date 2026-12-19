@@ -1990,8 +1990,8 @@ $("shutdownTopBtn").addEventListener("click", async () => {
 });
 
 // ------------------------------------------------------------- sticky sampler
-// Tuned defaults (repeat 1.1, last n 128, DRY 0.8) stay applied from now on:
-// every change is saved here and restored at load. Revisit once v1.1 is live.
+// Defaults tuned per active model: Nyx-RP loops easily -> repeat 1.15, DRY 1.0.
+// Every change is saved here and restored at load. Revisit when v1.1 lands.
 const SAMPLER_KEY = "rpchat.sampler.v1";
 const savedSampler = readStorage(SAMPLER_KEY, null);
 if (savedSampler) applySampler(savedSampler);
