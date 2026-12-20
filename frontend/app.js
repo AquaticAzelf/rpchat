@@ -401,7 +401,9 @@ function readSampler() {
     min_p: numberValue("minPNumber", 0.05),
     max_tokens: Number.isFinite(maxTokens) && maxTokens > 0 ? maxTokens : 256,
     repeat_penalty: numberValue("repeatPenaltyNumber", 1.0),
-    repeat_last_n: parseInt($("repeatLastN").value, 10) || 64,
+    repeat_last_n: Number.isFinite(parseInt($("repeatLastN").value, 10))
+      ? parseInt($("repeatLastN").value, 10)
+      : 64,
     dry_multiplier: numberValue("dryMultiplierNumber", 0.0),
     dry_base: numberValue("dryBaseNumber", 1.75),
   };
@@ -1761,40 +1763,44 @@ messageInput.focus();
 
 // ------------------------------------------------- character AI helper
 function extractJson(text) {
-  let s = String(text || "").replace(/```(?:json)?/gi, "");
-  const start = s.indexOf("{");
-  if (start < 0) return null;
-  let depth = 0;
-  let inString = false;
-  let esc = false;
-  for (let i = start; i < s.length; i++) {
-    const ch = s[i];
-    if (inString) {
-      if (esc) esc = false;
-      else if (ch === "\\") esc = true;
-      else if (ch === '"') inString = false;
-      continue;
-    }
-    if (ch === '"') inString = true;
-    else if (ch === "{") depth++;
-    else if (ch === "}") {
-      depth--;
-      if (depth === 0) {
-        const raw = s.slice(start, i + 1);
-        for (const candidate of [raw, repairJson(raw)]) {
-          try {
-            return JSON.parse(candidate);
-          } catch (_) {}
+  const s = String(text || "").replace(/```(?:json)?/gi, "");
+  let start = s.indexOf("{");
+  while (start >= 0) {
+    let depth = 0;
+    let inString = false;
+    let esc = false;
+    for (let i = start; i < s.length; i++) {
+      const ch = s[i];
+      if (inString) {
+        if (esc) esc = false;
+        else if (ch === "\\") esc = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') inString = true;
+      else if (ch === "{") depth++;
+      else if (ch === "}") {
+        depth--;
+        if (depth === 0) {
+          const raw = s.slice(start, i + 1);
+          for (const candidate of [raw, repairJson(raw)]) {
+            try {
+              return JSON.parse(candidate);
+            } catch (_) {}
+          }
+          break;
         }
-        return null;
       }
     }
-  }
-  const tail = s.slice(start);
-  for (const candidate of [tail + "}", repairJson(tail) + "}"]) {
-    try {
-      return JSON.parse(candidate);
-    } catch (_) {}
+    if (depth > 0) {
+      const tail = s.slice(start);
+      for (const candidate of [tail + "}", repairJson(tail) + "}"]) {
+        try {
+          return JSON.parse(candidate);
+        } catch (_) {}
+      }
+    }
+    start = s.indexOf("{", start + 1);
   }
   return null;
 }
@@ -1851,7 +1857,14 @@ async function generateOnce(prompt, system, maxTokens) {
     err.needsServer = true;
     throw err;
   }
-  if (!res.ok) throw new Error("HTTP " + res.status);
+  if (!res.ok) {
+    let detail = "HTTP " + res.status;
+    try {
+      const eb = await res.json();
+      if (eb && (eb.error || eb.message)) detail = String(eb.error || eb.message);
+    } catch (_) {}
+    throw new Error(detail);
+  }
   const data = await res.json();
   return String(data.reply || "");
 }
@@ -1886,6 +1899,10 @@ async function characterHelper(mode) {
           ". Make it specific and alive, not generic.";
   note.hidden = false;
   note.textContent = "Drafting with the local model…";
+  const gBtn = $("generateCharacterBtn");
+  const iBtn = $("improveCharacterBtn");
+  if (gBtn) gBtn.disabled = true;
+  if (iBtn) iBtn.disabled = true;
   try {
     let card = extractJson(await generateOnce(prompt, system, 384));
     if (!card) {
@@ -1934,6 +1951,9 @@ async function characterHelper(mode) {
       err && err.needsServer
         ? err.message
         : "Draft failed: " + (err && err.message ? err.message : err);
+  } finally {
+    if (gBtn) gBtn.disabled = false;
+    syncImproveGate();
   }
 }
 $("generateCharacterBtn").addEventListener("click", () => characterHelper("generate"));
@@ -1970,7 +1990,10 @@ $("charAvatarUrl").addEventListener("input", (e) => {
 // Reply length is a friendly face for max tokens (roughly 110 tokens a paragraph).
 $("replyLength").addEventListener("change", (e) => {
   const n = parseInt(e.target.value, 10) || 0;
-  if (n > 0) $("maxTokens").value = String(n * 110);
+  if (n > 0) {
+    $("maxTokens").value = String(n * 110);
+    $("maxTokens").dispatchEvent(new Event("change", { bubbles: true }));
+  }
 });
 
 // Lorebook import: one fact per line; keys guessed from the line, entries
@@ -2005,6 +2028,7 @@ document.querySelectorAll(".composer-shortcuts .chip").forEach((chip) => {
       messageInput.value.slice(0, start) + text + messageInput.value.slice(end);
     messageInput.focus();
     messageInput.selectionStart = messageInput.selectionEnd = start + text.length;
+    updateControls();
   });
 });
 
@@ -2024,8 +2048,8 @@ $("clearChatsBtn").addEventListener("click", async () => {
     for (const s of data.sessions || []) {
       await fetch("/api/session/" + encodeURIComponent(s.id), { method: "DELETE" });
     }
-    dataNote("All chats deleted.");
-    refreshSessions();
+    dataNote("All chats deleted. Reloading…");
+    setTimeout(() => location.reload(), 600);
   } catch (_) {
     dataNote("Could not clear chats.");
   }
