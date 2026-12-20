@@ -525,6 +525,10 @@ function buildPromptExtras() {
         "Write cinematically: strong staging, brief punchy sentences, show only what matters.",
       terse:
         "Keep replies terse: short sentences, minimal narration, dialogue-forward.",
+      lewd:
+        "Adult scenes are explicit: name body parts and acts directly (breasts, nipples, cock, pussy, clit, ass, cum, and the like) - never euphemisms like member, flower, core, heat, or 'entered her'. All characters are adults.",
+      "lewd-raw":
+        "Adult scenes are graphic and unfiltered: direct anatomical and crude words, full physical detail, arousal sounds and scent, positions updated on every movement. All characters are adults. Never fade to black.",
     }[style] || "";
   const n = parseInt($("replyLength")?.value || "0", 10) || 0;
   const lenLine = n > 0 ? "Keep each reply to about " + n + " paragraph(s)." : "";
