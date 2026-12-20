@@ -531,6 +531,8 @@ function buildPromptExtras() {
         "Adult scenes are explicit: name body parts and acts directly (breasts, nipples, cock, pussy, clit, ass, cum, and the like) - never euphemisms like member, flower, core, heat, or 'entered her'. All characters are adults.",
       "lewd-raw":
         "Adult scenes are graphic and unfiltered: direct anatomical and crude words, full physical detail, arousal sounds and scent, positions updated on every movement. All characters are adults. Never fade to black.",
+      "lewd-story":
+        "Write fully explicit adult story scenes, start to finish: sustained sexual narrative across the whole reply (build-up, acts, aftermath), direct anatomical vocabulary with no euphemisms, physical positions and contact updated on every significant movement, sounds, breath, scent, and interior feeling woven through action and dialogue. All characters are consenting adults. Never fade to black, never skip the scene, never write the user's lines.",
     }[style] || "";
   const n = parseInt($("replyLength")?.value || "0", 10) || 0;
   const lenLine = n > 0 ? "Keep each reply to about " + n + " paragraph(s)." : "";
