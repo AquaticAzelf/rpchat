@@ -247,9 +247,10 @@ impl Default for Config {
             gpu_layers: 0,
             batch: 0,
             ubatch: 0,
-            // Design defaults: flash attention on, q8_0 KV cache.
-            flash_attn: rpchat_core::FlashAttn::Enabled,
-            kv_type: rpchat_core::KvType::Q8_0,
+            // Measured CPU defaults: f16 KV + flash attention off
+            // (see rpchat-core EngineConfig::default).
+            flash_attn: rpchat_core::FlashAttn::Disabled,
+            kv_type: rpchat_core::KvType::F16,
             offload_kqv: true,
             mlock: false,
             // The per-turn KV save debounce default (60s), in seconds.
@@ -267,7 +268,7 @@ fn usage() -> &'static str {
 [--batch N] [--ubatch N] [--flash-attn auto|on|off] [--kv-type f16|q8_0|f32] [--offload-kqv true|false] \
 [--mlock true|false] [--kv-save-interval-secs N] [--frontend DIR] [--data-dir DIR]\n\
      \x20 defaults: --port 8787 --host 127.0.0.1 --ctx 16384 --threads (physical cores - 1) --gpu-layers 0 (CPU) \
---batch 0 --ubatch 0 (core defaults) --flash-attn on --kv-type q8_0 --offload-kqv true --mlock false \
+--batch 0 --ubatch 0 (core defaults) --flash-attn off --kv-type f16 --offload-kqv true --mlock false \
 --kv-save-interval-secs 60 --data-dir ./app-data\n\
      \x20 --threads 0 lets the core / llama.cpp choose\n\
      \x20 --host is loopback-only unless --allow-remote is passed (the API has no auth)\n\
@@ -2542,6 +2543,15 @@ async fn main() {
         eprintln!("error: --ctx must be > 0");
         std::process::exit(2);
     }
+    // Quantized V cache is only implemented on the flash-attention path
+    // (llama.cpp returns a null context otherwise), so reject the
+    // combination up front instead of failing at the first request.
+    if cfg.kv_type == rpchat_core::KvType::Q8_0
+        && cfg.flash_attn == rpchat_core::FlashAttn::Disabled
+    {
+        eprintln!("error: --kv-type q8_0 requires flash attention; pass --flash-attn on or use --kv-type f16");
+        std::process::exit(2);
+    }
     if !is_loopback_host(&cfg.host) {
         if !cfg.allow_remote {
             eprintln!(
@@ -3071,6 +3081,8 @@ mod tests {
         assert_eq!(cfg.host, "127.0.0.1");
         assert_eq!(cfg.ctx, 16384);
         assert_eq!(cfg.threads, rpchat_core::default_thread_count() as u32);
+        assert_eq!(cfg.flash_attn, rpchat_core::FlashAttn::Disabled);
+        assert_eq!(cfg.kv_type, rpchat_core::KvType::F16);
         assert_eq!(cfg.gpu_layers, 0);
         assert_eq!(cfg.kv_save_interval_secs, 60);
         assert!(!cfg.allow_remote);

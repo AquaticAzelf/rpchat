@@ -231,13 +231,17 @@ impl Default for EngineConfig {
             n_batch: 512,
             n_ubatch: 0,
             gpu_layers: 0,
-            // Design defaults (docs/superpowers/specs/
-            // 2026-12-16-rp-chat-app-design.md): flash attention on and a
-            // q8_0 KV cache. Auto/Enabled differ only on backends that
-            // support flash attention; q8_0 roughly halves KV memory.
-            flash_attn: FlashAttn::Enabled,
-            type_k: KvType::Q8_0,
-            type_v: KvType::Q8_0,
+            // Measured CPU defaults (Ryzen 5 5600, Qwen3.5-4B Q4_K_M):
+            // f16 KV without flash attention decodes ~10.4 tok/s at 7.7k
+            // context vs ~7.0 for q8_0 KV + flash attention, and prefills
+            // ~2x faster there; at short context it is equal or better.
+            // The CPU flash-attention kernel is slower per token than the
+            // plain attention path, and q8_0 KV adds dequant work; f16 is
+            // also the type the non-flash-attention path needs (quantized
+            // V cache requires flash attention).
+            flash_attn: FlashAttn::Disabled,
+            type_k: KvType::F16,
+            type_v: KvType::F16,
             offload_kqv: true,
             use_mlock: false,
         }
@@ -2355,8 +2359,11 @@ mod tests {
     #[test]
     fn cpu_defaults_are_design_aligned() {
         let cfg = EngineConfig::default();
-        assert_eq!(cfg.flash_attn, FlashAttn::Enabled);
-        assert_eq!((cfg.type_k, cfg.type_v), (KvType::Q8_0, KvType::Q8_0));
+        // Measured CPU defaults: f16 KV + flash attention off (the CPU
+        // FA kernel is slower for single-token decode, and f16 is the
+        // type the non-FA path supports).
+        assert_eq!(cfg.flash_attn, FlashAttn::Disabled);
+        assert_eq!((cfg.type_k, cfg.type_v), (KvType::F16, KvType::F16));
         // Physical cores never exceed the logical count; the thread
         // default is physical - 1, at least 1.
         let logical = std::thread::available_parallelism()
