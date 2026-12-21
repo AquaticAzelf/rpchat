@@ -347,6 +347,15 @@ impl ChatMsg {
     }
 }
 
+/// Append a finished reply to the history, unless it is empty: a turn
+/// cancelled before the first token must not leave an empty assistant
+/// message behind.
+fn commit_reply(messages: &mut Vec<ChatMsg>, text: &str) {
+    if !text.is_empty() {
+        messages.push(ChatMsg::assistant(text));
+    }
+}
+
 /// Token counts and timings for one generation call.
 ///
 /// `prompt_tokens` is the number of prompt tokens actually decoded during
@@ -384,12 +393,56 @@ fn rate(tokens: usize, elapsed: Duration) -> f64 {
     }
 }
 
+/// Whether an [`EngineError`] was caused by the request itself (bad sampler
+/// ranges, prompt + max_tokens over n_ctx, empty input, ...) or by the engine
+/// failing internally (context creation, decode, KV state IO, ...). The
+/// server maps request errors to 400 and internal ones to 500.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineErrorKind {
+    Request,
+    Internal,
+}
+
 #[derive(Debug)]
-pub struct EngineError(String);
+pub struct EngineError {
+    kind: EngineErrorKind,
+    message: String,
+}
+
+impl EngineError {
+    /// An error caused by the caller's request parameters.
+    pub fn request(message: impl Into<String>) -> Self {
+        Self {
+            kind: EngineErrorKind::Request,
+            message: message.into(),
+        }
+    }
+
+    /// An error from the engine itself, not from the request's shape.
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self {
+            kind: EngineErrorKind::Internal,
+            message: message.into(),
+        }
+    }
+
+    pub fn kind(&self) -> EngineErrorKind {
+        self.kind
+    }
+
+    /// True when the request's parameters caused this error (-> 400).
+    pub fn is_request(&self) -> bool {
+        self.kind == EngineErrorKind::Request
+    }
+
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
 
 impl fmt::Display for EngineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
@@ -397,14 +450,18 @@ impl std::error::Error for EngineError {}
 
 impl From<String> for EngineError {
     fn from(msg: String) -> Self {
-        Self(msg)
+        Self::request(msg)
     }
 }
 
 pub type Result<T> = std::result::Result<T, EngineError>;
 
 fn err<T>(msg: impl Into<String>) -> Result<T> {
-    Err(EngineError(msg.into()))
+    Err(EngineError::request(msg))
+}
+
+fn internal_err<T>(msg: impl Into<String>) -> Result<T> {
+    Err(EngineError::internal(msg))
 }
 
 fn validate_sampler(sp: &SamplerParams) -> Result<()> {
@@ -699,6 +756,22 @@ pub fn take_completed_utf8(bytes: &mut Vec<u8>) -> String {
     }
 }
 
+/// Context size for a one-shot generation call: `prompt_len + max_tokens`
+/// with 20% headroom and 64 extra slots (speculative drafts, the EOG token),
+/// bounded by the engine context. A short draft then allocates a small KV
+/// cache instead of the engine's full `n_ctx`. Callers must already have
+/// checked that `prompt_len + max_tokens` fits `engine_ctx`; the result is
+/// always at least that sum when it does.
+pub fn one_shot_ctx_size(prompt_len: usize, max_tokens: usize, engine_ctx: u32) -> u32 {
+    let want = prompt_len.saturating_add(max_tokens);
+    let padded = want
+        .saturating_mul(6)
+        .div_ceil(5)
+        .saturating_add(64)
+        .max(want);
+    padded.clamp(1, engine_ctx.max(1) as usize) as u32
+}
+
 pub struct Engine {
     backend: LlamaBackend,
     model: LlamaModel,
@@ -738,7 +811,8 @@ impl Engine {
         if config.n_batch == 0 {
             config.n_batch = 512;
         }
-        let backend = LlamaBackend::init().map_err(|e| EngineError(format!("backend init: {e}")))?;
+        let backend =
+            LlamaBackend::init().map_err(|e| EngineError::internal(format!("backend init: {e}")))?;
         let mut model_params = LlamaModelParams::default().with_use_mmap(true);
         if config.use_mlock {
             model_params = model_params.with_use_mlock(true);
@@ -746,8 +820,9 @@ impl Engine {
         if config.gpu_layers > 0 {
             model_params = model_params.with_n_gpu_layers(config.gpu_layers);
         }
-        let model = LlamaModel::load_from_file(&backend, path, &model_params)
-            .map_err(|e| EngineError(format!("load model {}: {e}", path.display())))?;
+        let model = LlamaModel::load_from_file(&backend, path, &model_params).map_err(|e| {
+            EngineError::internal(format!("load model {}: {e}", path.display()))
+        })?;
         Ok(Self {
             backend,
             model,
@@ -765,21 +840,35 @@ impl Engine {
     }
 
     fn batch_cap(&self) -> usize {
-        (self.config.n_batch as usize)
-            .min(self.config.n_ctx as usize)
-            .max(1)
+        self.batch_cap_for(self.config.n_ctx)
     }
 
-    fn ubatch_cap(&self) -> u32 {
+    /// Max tokens per decode batch for a context of `n_ctx` slots: the
+    /// configured batch size, never larger than the context itself.
+    fn batch_cap_for(&self, n_ctx: u32) -> usize {
+        (self.config.n_batch as usize).min(n_ctx as usize).max(1)
+    }
+
+    fn ubatch_cap_for(&self, batch_cap: usize) -> u32 {
         let ub = if self.config.n_ubatch == 0 {
             512
         } else {
             self.config.n_ubatch
         };
-        ub.min(self.batch_cap() as u32).max(1)
+        (ub as usize).min(batch_cap).max(1) as u32
     }
 
     fn new_context(&self) -> Result<LlamaContext<'_>> {
+        self.new_context_sized(self.config.n_ctx)
+    }
+
+    /// Create a context with `n_ctx` KV slots (clamped to at least 1).
+    /// One-shot generation passes a per-call size just big enough for its
+    /// prompt + max_tokens instead of the engine's full context, so a short
+    /// draft does not allocate the whole KV cache.
+    fn new_context_sized(&self, n_ctx: u32) -> Result<LlamaContext<'_>> {
+        let n_ctx = n_ctx.max(1);
+        let batch_cap = self.batch_cap_for(n_ctx);
         fn kv(t: KvType) -> llama_cpp_2::context::params::KvCacheType {
             use llama_cpp_2::context::params::KvCacheType;
             match t {
@@ -789,9 +878,9 @@ impl Engine {
             }
         }
         let mut ctx_params = LlamaContextParams::default()
-            .with_n_ctx(NonZeroU32::new(self.config.n_ctx))
-            .with_n_batch(self.batch_cap() as u32)
-            .with_n_ubatch(self.ubatch_cap())
+            .with_n_ctx(NonZeroU32::new(n_ctx))
+            .with_n_batch(batch_cap as u32)
+            .with_n_ubatch(self.ubatch_cap_for(batch_cap))
             .with_type_k(kv(self.config.type_k))
             .with_type_v(kv(self.config.type_v))
             .with_offload_kqv(self.config.offload_kqv);
@@ -816,7 +905,7 @@ impl Engine {
         }
         self.model
             .new_context(&self.backend, ctx_params)
-            .map_err(|e| EngineError(format!("create context: {e}")))
+            .map_err(|e| EngineError::internal(format!("create context: {e}")))
     }
 
     fn tokenize(&self, text: &str) -> Vec<LlamaToken> {
@@ -955,15 +1044,19 @@ impl Engine {
             return err("empty prompt");
         }
         let prompt_len = prompt_tokens.len();
-        if prompt_len + sampler.max_tokens > self.config.n_ctx as usize {
+        if prompt_len.saturating_add(sampler.max_tokens) > self.config.n_ctx as usize {
             return err(format!(
                 "prompt ({prompt_len} tokens) + max_tokens ({}) exceeds n_ctx ({})",
                 sampler.max_tokens, self.config.n_ctx
             ));
         }
 
-        let mut ctx = self.new_context()?;
-        let batch_cap = self.batch_cap();
+        // Size this call's KV to what it can actually use (prompt + max
+        // tokens + headroom), not the engine's full n_ctx: /api/generate is
+        // one-shot, so a full-size context per call would just waste memory.
+        let call_ctx = one_shot_ctx_size(prompt_len, sampler.max_tokens, self.config.n_ctx);
+        let mut ctx = self.new_context_sized(call_ctx)?;
+        let batch_cap = self.batch_cap_for(call_ctx);
         let mut batch = LlamaBatch::new(batch_cap, 1);
 
         let t_start = Instant::now();
@@ -1254,7 +1347,7 @@ impl<'engine> Session<'engine> {
         self.ctx
             .state_seq_save_file(path, 0, &self.token_history[..n])
             .map_err(|e| {
-                EngineError(format!("save KV state {}: {e}", path.display()))
+                EngineError::internal(format!("save KV state {}: {e}", path.display()))
             })?;
         Ok(n)
     }
@@ -1271,13 +1364,13 @@ impl<'engine> Session<'engine> {
             .ctx
             .state_seq_load_file(path, 0, max_tokens)
             .map_err(|e| {
-                EngineError(format!("load KV state {}: {e}", path.display()))
+                EngineError::internal(format!("load KV state {}: {e}", path.display()))
             })?;
         if tokens.is_empty() {
-            return err(format!("KV state {} contains no tokens", path.display()));
+            return internal_err(format!("KV state {} contains no tokens", path.display()));
         }
         if tokens.len() > max_tokens {
-            return err(format!(
+            return internal_err(format!(
                 "KV state {} has {} tokens > n_ctx {max_tokens}",
                 path.display(),
                 tokens.len()
@@ -1424,7 +1517,7 @@ impl<'engine> Session<'engine> {
         if rendered_tokens.is_empty() {
             return err("empty rendered prompt");
         }
-        if rendered_tokens.len() + sampler.max_tokens > n_ctx {
+        if rendered_tokens.len().saturating_add(sampler.max_tokens) > n_ctx {
             return err(format!(
                 "prompt ({} tokens) + max_tokens ({}) exceeds n_ctx ({n_ctx})",
                 rendered_tokens.len(),
@@ -1445,7 +1538,7 @@ impl<'engine> Session<'engine> {
         if suffix.is_empty() {
             // feed_plan guarantees this cannot happen; be loud if it does.
             self.invalidate_cache();
-            return err("internal: empty incremental suffix");
+            return internal_err("internal: empty incremental suffix");
         }
 
         // Commit candidate messages only once the size check passed.
@@ -1519,9 +1612,7 @@ impl<'engine> Session<'engine> {
             // A turn cancelled before the first token has an empty reply:
             // do not commit an empty assistant message to the history
             // (review2 minor #17).
-            if !run.text.is_empty() {
-                self.messages.push(ChatMsg::assistant(run.text.clone()));
-            }
+            commit_reply(&mut self.messages, &run.text);
             Ok((run.text, stats))
         }
     }
@@ -1538,7 +1629,7 @@ fn decode_tokens(
     batch_cap: usize,
 ) -> Result<()> {
     if tokens.is_empty() {
-        return err("decode_tokens: no tokens");
+        return internal_err("decode_tokens: no tokens");
     }
     let total_chunks = tokens.len().div_ceil(batch_cap);
     for (chunk_idx, chunk) in tokens.chunks(batch_cap).enumerate() {
@@ -1549,10 +1640,10 @@ fn decode_tokens(
             let logits = is_last_chunk && j + 1 == chunk.len();
             batch
                 .add(*token, pos, &[0], logits)
-                .map_err(|e| EngineError(format!("batch add prompt token: {e}")))?;
+                .map_err(|e| EngineError::internal(format!("batch add prompt token: {e}")))?;
         }
         ctx.decode(batch)
-            .map_err(|e| EngineError(format!("decode prompt: {e}")))?;
+            .map_err(|e| EngineError::internal(format!("decode prompt: {e}")))?;
     }
     Ok(())
 }
@@ -1708,10 +1799,12 @@ fn run_generation(
                     for (j, tok) in draft.iter().enumerate() {
                         batch
                             .add(*tok, n_cur + j as i32, &[0], true)
-                            .map_err(|e| EngineError(format!("batch add draft token: {e}")))?;
+                            .map_err(|e| {
+                                EngineError::internal(format!("batch add draft token: {e}"))
+                            })?;
                     }
                     ctx.decode(batch)
-                        .map_err(|e| EngineError(format!("decode draft: {e}")))?;
+                        .map_err(|e| EngineError::internal(format!("decode draft: {e}")))?;
                     // Verify the tail; the batch index for draft[j] is j-1
                     // and the bonus token comes from the last position.
                     let step = spec_accept_with(&draft[1..], |j| {
@@ -1728,7 +1821,9 @@ fn run_generation(
                     // Rejected drafts leave invalid KV entries behind.
                     if accepted < draft.len() {
                         ctx.kv_cache_seq_rm(0, Some(n_cur as u32 + accepted as u32), None)
-                            .map_err(|e| EngineError(format!("drop rejected draft KV: {e}")))?;
+                            .map_err(|e| {
+                                EngineError::internal(format!("drop rejected draft KV: {e}"))
+                            })?;
                     }
                 }
             }
@@ -1765,7 +1860,7 @@ fn run_generation(
         if produced_fed > 0 {
             if abort && pushed < produced_fed {
                 ctx.kv_cache_seq_rm(0, Some(n_cur as u32 + pushed as u32), None)
-                    .map_err(|e| EngineError(format!("trim draft KV: {e}")))?;
+                    .map_err(|e| EngineError::internal(format!("trim draft KV: {e}")))?;
             }
             fed_tokens += pushed.min(produced_fed);
         }
@@ -1775,13 +1870,16 @@ fn run_generation(
 
         // Feed the last produced token to extend KV and get next logits.
         // Accepted drafts already occupy n_cur..n_cur+produced_fed-1.
-        let last = *produced.last().expect("round produced at least one token");
+        let Some(&last) = produced.last() else {
+            // Every round above either drafts or samples at least one token.
+            return internal_err("internal: generation round produced no token");
+        };
         batch.clear();
         batch
             .add(last, n_cur + produced_fed as i32, &[0], true)
-            .map_err(|e| EngineError(format!("batch add generated token: {e}")))?;
+            .map_err(|e| EngineError::internal(format!("batch add generated token: {e}")))?;
         ctx.decode(batch)
-            .map_err(|e| EngineError(format!("decode generated token: {e}")))?;
+            .map_err(|e| EngineError::internal(format!("decode generated token: {e}")))?;
         // KV now holds the accepted draft tokens plus this last one.
         n_cur += produced_fed as i32 + 1;
         fed_tokens += 1;
@@ -2281,6 +2379,52 @@ mod tests {
     }
 
     #[test]
+    fn engine_error_kinds_are_explicit() {
+        let request = EngineError::request("invalid top_p");
+        assert!(request.is_request());
+        assert_eq!(request.kind(), EngineErrorKind::Request);
+        assert_eq!(request.to_string(), "invalid top_p");
+        assert_eq!(request.message(), "invalid top_p");
+        let internal = EngineError::internal("decode prompt: boom");
+        assert!(!internal.is_request());
+        assert_eq!(internal.kind(), EngineErrorKind::Internal);
+        // From<String> keeps the historical request default.
+        assert!(EngineError::from("x".to_string()).is_request());
+    }
+
+    #[test]
+    fn one_shot_ctx_size_is_bounded_and_padded() {
+        // ceil((10+10)*1.2) + 64 = 24 + 64.
+        assert_eq!(one_shot_ctx_size(10, 10, 16_384), 88);
+        // Exact integer math: ceil(21*1.2) = 26 -> 90.
+        assert_eq!(one_shot_ctx_size(11, 10, 16_384), 90);
+        // Never larger than the engine context.
+        assert_eq!(one_shot_ctx_size(16_000, 300, 16_384), 16_384);
+        // Never smaller than prompt + max_tokens when they fit, so the
+        // engine-level size check stays sufficient for the call context.
+        for (prompt, max) in [(1, 1), (100, 200), (4096, 1024)] {
+            let n = one_shot_ctx_size(prompt, max, 16_384);
+            assert!(n as usize >= prompt + max, "{prompt}+{max} -> {n}");
+            assert!(n <= 16_384);
+        }
+        // Saturates instead of overflowing on hostile max_tokens.
+        assert_eq!(one_shot_ctx_size(10, usize::MAX, 16_384), 16_384);
+        // Degenerate engine context still yields a usable (>= 1) size.
+        assert_eq!(one_shot_ctx_size(0, 0, 0), 1);
+    }
+
+    #[test]
+    fn commit_reply_skips_empty_replies() {
+        let mut msgs = vec![ChatMsg::user("hi")];
+        // A turn cancelled before the first token has no reply to commit.
+        commit_reply(&mut msgs, "");
+        assert_eq!(msgs.len(), 1);
+        commit_reply(&mut msgs, "hello");
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[1], ChatMsg::assistant("hello"));
+    }
+
+    #[test]
     #[ignore = "needs a GGUF model via RPCHAT_TEST_MODEL"]
     fn model_generate_stream_smoke() {
         let Ok(path) = std::env::var("RPCHAT_TEST_MODEL") else {
@@ -2325,5 +2469,50 @@ mod tests {
         assert!(stats.cached_tokens > 0, "expected KV reuse after load");
         assert!(!reply1.is_empty() && !reply2.is_empty());
         let _ = std::fs::remove_file(&state);
+    }
+
+    #[test]
+    #[ignore = "needs a GGUF model via RPCHAT_TEST_MODEL"]
+    fn model_cancel_before_first_token_commits_no_empty_reply() {
+        let Ok(path) = std::env::var("RPCHAT_TEST_MODEL") else {
+            return;
+        };
+        let engine = Engine::load(Path::new(&path), 2048, Some(4), 0).expect("load model");
+        let mut sp = SamplerParams::default();
+        sp.max_tokens = 8;
+        let mut session = engine
+            .new_session_with_system(Some("You are terse."))
+            .unwrap();
+        // Already cancelled: the decode loop stops before sampling anything.
+        let cancel = AtomicBool::new(true);
+        let (reply, stats) = session
+            .chat_turn_with_system("Name a color.", None, &sp, Some(&cancel), |_| {})
+            .unwrap();
+        assert!(reply.is_empty());
+        assert_eq!(stats.gen_tokens, 0);
+        // The user message is committed; no empty assistant message is
+        // (review2 minor #17).
+        assert_eq!(session.messages().len(), 2);
+        assert_eq!(session.messages()[1].role, "user");
+    }
+
+    #[test]
+    #[ignore = "needs a GGUF model via RPCHAT_TEST_MODEL"]
+    fn model_one_shot_generate_runs_in_a_sized_context() {
+        let Ok(path) = std::env::var("RPCHAT_TEST_MODEL") else {
+            return;
+        };
+        let engine = Engine::load(Path::new(&path), 2048, Some(4), 0).expect("load model");
+        let msgs = vec![ChatMsg::user("Name one color.")];
+        let mut sp = SamplerParams::default();
+        sp.temperature = 0.0;
+        sp.max_tokens = 8;
+        // The per-call context is prompt + max_tokens (+ headroom), far
+        // below n_ctx; a too-small sized context would fail right here.
+        let (_, stats) = engine
+            .generate_msgs(&msgs, &sp)
+            .expect("sized one-shot generate");
+        assert!(stats.prompt_tokens > 0);
+        assert!(stats.gen_tokens <= 8);
     }
 }
