@@ -150,7 +150,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures_util::StreamExt;
-use rpchat_core::{ChatMsg, Engine, EngineConfig, GenStats, SamplerParams, Session};
+use rpchat_core::{ChatMsg, Engine, EngineConfig, EngineError, GenStats, SamplerParams, Session};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::mpsc::{channel, Sender};
@@ -252,7 +252,8 @@ impl Default for Config {
             kv_type: rpchat_core::KvType::Q8_0,
             offload_kqv: true,
             mlock: false,
-            kv_save_interval_secs: 60,
+            // The per-turn KV save debounce default (60s), in seconds.
+            kv_save_interval_secs: KV_SAVE_DEBOUNCE_MS / 1000,
             frontend: None,
             data_dir: PathBuf::from("app-data"),
             allow_remote: false,
@@ -548,26 +549,36 @@ impl StoredMessage {
 /// Sampler settings as stored on a session and returned by
 /// `GET /api/session/{id}`. Defaults are the spec RP preset
 /// (temp 0.8 / top_p 0.95 / min_p 0.05 / max_tokens 256) plus neutral
-/// repetition-control values (E2, see [`SamplerParams::default`]); the
-/// serde defaults on the new fields keep pre-E2 stored sessions loading.
+/// repetition-control values (E2, see [`SamplerParams::default`]): every
+/// field maps 1:1 to/from the core [`SamplerParams`], and neutral means
+/// "no effect on the sampler chain" (repeat_penalty 1.0, freq/present 0.0,
+/// dry_multiplier 0.0). The serde defaults keep stored sessions from older
+/// builds loading unchanged when a field is missing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct SamplerWire {
     temp: f32,
     top_p: f32,
     min_p: f32,
     max_tokens: usize,
+    /// Repetition penalty (1.0 = neutral/off).
     #[serde(default = "default_repeat_penalty")]
     repeat_penalty: f32,
+    /// Last-N window for the penalty and DRY samplers (0 disables them).
     #[serde(default = "default_repeat_last_n")]
     repeat_last_n: i32,
+    /// Frequency penalty (0.0 = neutral/off).
     #[serde(default)]
     freq_penalty: f32,
+    /// Presence penalty (0.0 = neutral/off).
     #[serde(default)]
     present_penalty: f32,
+    /// DRY repetition multiplier (0.0 = neutral/off).
     #[serde(default)]
     dry_multiplier: f32,
+    /// DRY exponential base (only used when dry_multiplier > 0).
     #[serde(default = "default_dry_base")]
     dry_base: f32,
+    /// DRY minimum repeat length (only used when dry_multiplier > 0).
     #[serde(default = "default_dry_allowed_len")]
     dry_allowed_len: i32,
 }
@@ -1696,7 +1707,10 @@ fn run_generation(
             GenKind::Chat { .. } => Vec::new(),
         };
         let sampler = resolve_sampler(sampler_input.as_ref(), &entry.sampler);
-        let mut core = entry.core.take().expect("ensure_core populated core");
+        let Some(mut core) = entry.core.take() else {
+            // ensure_core above either populated it or returned an error.
+            return Err("internal: session core missing after ensure_core".to_string());
+        };
         // Cooperative stop: the token callback sets this flag when the SSE
         // client hung up (receiver dropped -> blocking_send fails); the
         // core decode loop polls it once per round and ends the turn early,
@@ -1842,6 +1856,36 @@ impl Drop for CancelOnDrop {
     }
 }
 
+/// Failure of a one-shot generation request. Request-shaped errors
+/// (sampler ranges, prompt + max_tokens over n_ctx, empty input) map to
+/// 400; engine failures (context creation, decode) and task plumbing
+/// failures map to 500.
+#[derive(Debug, Clone)]
+struct GenFailure {
+    status: StatusCode,
+    message: String,
+}
+
+impl GenFailure {
+    fn from_engine(e: EngineError) -> Self {
+        Self {
+            status: if e.is_request() {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            },
+            message: e.to_string(),
+        }
+    }
+
+    fn internal(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: message.into(),
+        }
+    }
+}
+
 /// Run one-shot generation on the blocking pool under the generation gate.
 ///
 /// The gate and the blocking work live in a spawned task, not the caller's
@@ -1852,8 +1896,8 @@ impl Drop for CancelOnDrop {
 async fn run_one_shot_generation(
     gate: Arc<TokioMutex<()>>,
     cancel: Arc<AtomicBool>,
-    work: impl FnOnce(&AtomicBool) -> Result<(String, GenStats), String> + Send + 'static,
-) -> Result<(String, GenStats), String> {
+    work: impl FnOnce(&AtomicBool) -> Result<(String, GenStats), GenFailure> + Send + 'static,
+) -> Result<(String, GenStats), GenFailure> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let _gate = gate.lock().await;
@@ -1865,17 +1909,27 @@ async fn run_one_shot_generation(
         let joined = tokio::task::spawn_blocking(move || work(&cancel)).await;
         let _ = tx.send(match joined {
             Ok(result) => result,
-            Err(e) => Err(format!("generation task failed: {e}")),
+            Err(e) => Err(GenFailure::internal(format!(
+                "generation task failed: {e}"
+            ))),
         });
     });
     rx.await
-        .unwrap_or_else(|_| Err("generation task dropped".to_string()))
+        .unwrap_or_else(|_| Err(GenFailure::internal("generation task dropped")))
 }
 
 // ------------------------------------------------------------ handlers
 
 fn err_response(status: StatusCode, message: impl Into<String>) -> (StatusCode, Json<Value>) {
     (status, Json(json!({ "error": message.into() })))
+}
+
+/// The process-lifetime engine, or a 500 when a router test state was
+/// built without one (the real server always loads a model first).
+fn engine_or_500(state: &AppState) -> Result<&'static Engine, (StatusCode, Json<Value>)> {
+    state.engine.ok_or_else(|| {
+        err_response(StatusCode::INTERNAL_SERVER_ERROR, "engine not loaded")
+    })
 }
 
 async fn health(State(state): State<AppState>) -> Json<Value> {
@@ -2008,16 +2062,15 @@ fn create_entry(
         last_kv_save_ms: 0,
     };
     entry.history.retain(|m| m.role != "system");
-    map.insert(id.clone(), entry);
-    // entry was moved into the map; persist from the stored copy.
-    let stored = map.get(&id).expect("just inserted");
-    if let Err(e) = persist_session(&state.data_dir, stored) {
-        map.remove(&id);
+    // Persist before publishing the entry: a failed write leaves the map
+    // untouched (no half-created session).
+    if let Err(e) = persist_session(&state.data_dir, &entry) {
         return Err(err_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("persist session: {e}"),
         ));
     }
+    map.insert(id.clone(), entry);
     Ok(id)
 }
 
@@ -2111,9 +2164,7 @@ async fn chat(
         prompt_extras: req.prompt_extras,
     };
     let sampler_input = req.sampler;
-    let engine = state
-        .engine
-        .expect("engine is always present when serving generation routes");
+    let engine = engine_or_500(&state)?;
     let sessions = state.sessions.clone();
     let data_dir = state.data_dir.clone();
     let kv_save_debounce_ms = state.kv_save_debounce_ms;
@@ -2154,9 +2205,7 @@ async fn gen_action(
         return Err(err_response(StatusCode::BAD_REQUEST, "session_id must not be empty"));
     }
     let session_id = validate_session_id(&session_id)?;
-    let engine = state
-        .engine
-        .expect("engine is always present when serving generation routes");
+    let engine = engine_or_500(&state)?;
     let sessions = state.sessions.clone();
     let data_dir = state.data_dir.clone();
     let kv_save_debounce_ms = state.kv_save_debounce_ms;
@@ -2380,18 +2429,13 @@ async fn generate(
         messages.push(ChatMsg::system(system));
     }
     messages.push(ChatMsg::user(req.prompt));
-    let engine = state
-        .engine
-        .expect("engine is always present when serving generation routes");
+    let engine = engine_or_500(&state)?;
     let cancel = Arc::new(AtomicBool::new(false));
     let guard = CancelOnDrop(cancel.clone());
-    // Core errors on this path are request-shaped (sampler ranges,
-    // prompt + max_tokens vs n_ctx) or rare decode failures; surface the
-    // core message as a 400 instead of inventing a mapping.
     let result = run_one_shot_generation(state.gate.clone(), cancel, move |cancel| {
         engine
             .generate_msgs_with_cancel(&messages, &sampler, Some(cancel))
-            .map_err(|e| e.to_string())
+            .map_err(GenFailure::from_engine)
     })
     .await;
     drop(guard);
@@ -2405,7 +2449,7 @@ async fn generate(
                 "elapsed_ms": stats.elapsed.as_millis(),
             },
         }))),
-        Err(message) => Err(err_response(StatusCode::BAD_REQUEST, message)),
+        Err(failure) => Err(err_response(failure.status, failure.message)),
     }
 }
 
@@ -3149,16 +3193,39 @@ mod tests {
         assert_eq!((w.temp, w.top_p, w.min_p, w.max_tokens), (0.8, 0.95, 0.05, 256));
         let d = SamplerParams::default();
         assert_eq!(
-            (w.repeat_penalty, w.repeat_last_n, w.dry_base, w.dry_allowed_len),
-            (d.repeat_penalty, d.repeat_last_n, d.dry_base, d.dry_allowed_len)
+            (
+                w.repeat_penalty,
+                w.repeat_last_n,
+                w.freq_penalty,
+                w.present_penalty,
+                w.dry_multiplier,
+                w.dry_base,
+                w.dry_allowed_len,
+            ),
+            (
+                d.repeat_penalty,
+                d.repeat_last_n,
+                d.freq_penalty,
+                d.present_penalty,
+                d.dry_multiplier,
+                d.dry_base,
+                d.dry_allowed_len,
+            )
         );
         // Serde defaults on new fields keep pre-E2 stored sessions loading.
         let legacy: SamplerWire =
             serde_json::from_str(r#"{"temp":0.7,"top_p":0.9,"min_p":0.02,"max_tokens":128}"#)
                 .unwrap();
         assert_eq!(
-            (legacy.repeat_penalty, legacy.repeat_last_n, legacy.dry_multiplier),
-            (1.0, 64, 0.0)
+            (
+                legacy.repeat_penalty,
+                legacy.repeat_last_n,
+                legacy.freq_penalty,
+                legacy.present_penalty,
+                legacy.dry_multiplier,
+                legacy.dry_allowed_len,
+            ),
+            (1.0, 64, 0.0, 0.0, 0.0, 2)
         );
         let core = w.to_core();
         assert_eq!(core.temperature, 0.8);
@@ -3170,6 +3237,70 @@ mod tests {
             ..SamplerInput::default()
         };
         assert_eq!(resolve_sampler(Some(&input), &w).temperature, 0.3);
+    }
+
+    #[test]
+    fn sampler_wire_roundtrips_every_field() {
+        // Every sampler knob the API accepts survives wire -> core -> wire
+        // and a JSON round-trip (freq/present/dry_allowed_len included:
+        // the frontend readSampler/applySampler gap is fixed separately,
+        // the server side must not drop them).
+        let wire = SamplerWire {
+            temp: 0.7,
+            top_p: 0.9,
+            min_p: 0.02,
+            max_tokens: 128,
+            repeat_penalty: 1.1,
+            repeat_last_n: 32,
+            freq_penalty: 0.1,
+            present_penalty: 0.2,
+            dry_multiplier: 0.8,
+            dry_base: 1.5,
+            dry_allowed_len: 3,
+        };
+        let core = wire.to_core();
+        assert_eq!(
+            (
+                core.freq_penalty,
+                core.present_penalty,
+                core.dry_allowed_len,
+                core.dry_multiplier,
+                core.repeat_penalty,
+            ),
+            (0.1, 0.2, 3, 0.8, 1.1)
+        );
+        assert_eq!(SamplerWire::from_core(&core), wire);
+        let json = serde_json::to_value(&wire).unwrap();
+        for field in [
+            "temp",
+            "top_p",
+            "min_p",
+            "max_tokens",
+            "repeat_penalty",
+            "repeat_last_n",
+            "freq_penalty",
+            "present_penalty",
+            "dry_multiplier",
+            "dry_base",
+            "dry_allowed_len",
+        ] {
+            assert!(json.get(field).is_some(), "missing {field}");
+        }
+        let back: SamplerWire = serde_json::from_value(json).unwrap();
+        assert_eq!(back, wire);
+        assert_eq!(back.to_core().dry_allowed_len, 3);
+        // The stored session embeds the same wire shape.
+        let stored = StoredSession {
+            id: "s-1".into(),
+            character: CharacterCard::default(),
+            prompt_extras: PromptExtras::default(),
+            messages: Vec::new(),
+            sampler: wire.clone(),
+            updated_ms: 0,
+        };
+        let v = serde_json::to_value(&stored).unwrap();
+        let back: StoredSession = serde_json::from_value(v).unwrap();
+        assert_eq!(back.sampler, wire);
     }
 
     #[test]
@@ -3833,6 +3964,48 @@ mod tests {
         assert!(flag.load(Ordering::Relaxed));
     }
 
+    #[test]
+    fn gen_failure_maps_request_to_400_and_internal_to_500() {
+        let request = GenFailure::from_engine(EngineError::request("invalid top_p 0"));
+        assert_eq!(request.status, StatusCode::BAD_REQUEST);
+        assert_eq!(request.message, "invalid top_p 0");
+        let internal = GenFailure::from_engine(EngineError::internal("decode prompt: boom"));
+        assert_eq!(internal.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(internal.message, "decode prompt: boom");
+        assert_eq!(
+            GenFailure::internal("generation task failed").status,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
+    #[tokio::test]
+    async fn http_generation_without_engine_is_500_not_panic() {
+        let (app, dir) = test_router("no-engine");
+        // Valid request shapes reach the engine lookup; a router test
+        // state has none, which is a 500 (the real server always has one)
+        // rather than a panic.
+        let (status, v) = send(
+            &app,
+            "POST",
+            "/api/generate",
+            Some(json!({"prompt": "hi"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(v["error"].as_str().unwrap().contains("engine"));
+        let (status, _) = send(&app, "POST", "/api/chat", Some(json!({"message": "hi"}))).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        let (status, _) = send(
+            &app,
+            "POST",
+            "/api/chat/regenerate",
+            Some(json!({"session_id": "s-x"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn http_generate_validates_before_generation() {
         let (app, dir) = test_router("generate-validate");
@@ -3904,6 +4077,24 @@ mod tests {
         // No session is created or persisted by /api/generate.
         let (_, sessions) = send(&app, "GET", "/api/sessions", None).await;
         assert_eq!(sessions["sessions"].as_array().unwrap().len(), 0);
+        // Request-shaped core errors stay 400 (sampler range here).
+        let (status, _) = send(
+            &app,
+            "POST",
+            "/api/generate",
+            Some(json!({"prompt": "hi", "sampler": {"top_p": 0.0}})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // ...and a prompt that cannot fit n_ctx is a 400 too.
+        let (status, _) = send(
+            &app,
+            "POST",
+            "/api/generate",
+            Some(json!({"prompt": "word ".repeat(4000), "max_tokens": 8})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
