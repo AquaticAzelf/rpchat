@@ -1,0 +1,419 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rpchat - interface worlds</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%23f3f0e8'/%3E%3Crect x='5' y='5' width='22' height='22' fill='%23fbf9f2' stroke='%231c1a15'/%3E%3Crect x='5' y='5' width='22' height='3' fill='%23ff5a1f'/%3E%3C/svg%3E">
+<style>
+  :root {
+    --ground: #f3f0e8;
+    --card: #fbf9f2;
+    --card-hi: #fffdf7;
+    --ink: #1c1a15;
+    --muted: #5b564a;
+    --body-soft: #454137;
+    --hairline: rgba(28, 26, 21, 0.16);
+    --hairline-strong: rgba(28, 26, 21, 0.32);
+    --serif: "Palatino Linotype", "Book Antiqua", Palatino, Georgia, serif;
+    --sans: "Segoe UI", system-ui, -apple-system, sans-serif;
+    --mono: "Cascadia Mono", Consolas, ui-monospace, monospace;
+  }
+
+  * { box-sizing: border-box; }
+
+  html { background: var(--ground); }
+
+  body {
+    margin: 0;
+    background: var(--ground);
+    color: var(--ink);
+    font-family: var(--sans);
+    font-size: 16px;
+    line-height: 1.5;
+    text-rendering: optimizeLegibility;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  ::selection { background: var(--ink); color: var(--ground); }
+
+  .page {
+    max-width: 1160px;
+    margin: 0 auto;
+    padding: 0 24px 64px;
+  }
+
+  .masthead { padding-top: 48px; }
+
+  .masthead-row {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    padding-bottom: 14px;
+    border-bottom: 1px solid var(--ink);
+  }
+
+  .brand {
+    font-family: var(--mono);
+    font-size: 13px;
+    letter-spacing: 0.04em;
+  }
+
+  .count {
+    font-family: var(--mono);
+    font-size: 11px;
+    letter-spacing: 0.08em;
+    color: var(--muted);
+  }
+
+  h1 {
+    margin: 40px 0 0;
+    font-family: var(--serif);
+    font-weight: 400;
+    font-size: clamp(2.5rem, 6vw, 4.4rem);
+    line-height: 1.02;
+    letter-spacing: -0.02em;
+  }
+
+  .lede {
+    margin: 18px 0 44px;
+    max-width: 58ch;
+    color: var(--muted);
+    font-size: 16px;
+  }
+
+  .grid {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 16px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  @media (min-width: 680px) {
+    .grid { grid-template-columns: repeat(2, 1fr); }
+  }
+
+  @media (min-width: 1040px) {
+    .grid { grid-template-columns: repeat(3, 1fr); }
+  }
+
+  .card {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    padding: 20px 20px 18px;
+    background: var(--card);
+    border: 1px solid var(--hairline);
+    border-top: 2px solid var(--accent);
+    transition: background-color 140ms ease, border-color 140ms ease;
+  }
+
+  .card:hover {
+    background: var(--card-hi);
+    border-color: var(--hairline-strong);
+    border-top-color: var(--accent);
+  }
+
+  .card-title {
+    margin: 0;
+    font-family: var(--serif);
+    font-weight: 400;
+    font-size: 21px;
+    line-height: 1.2;
+    letter-spacing: -0.005em;
+  }
+
+  .card-link {
+    color: inherit;
+    text-decoration: underline;
+    text-decoration-thickness: 1px;
+    text-underline-offset: 4px;
+    text-decoration-color: rgba(28, 26, 21, 0.3);
+    transition: text-decoration-color 140ms ease;
+  }
+
+  .card-link::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+  }
+
+  .card:hover .card-link { text-decoration-color: var(--accent); }
+
+  .card-link:focus-visible { outline: none; }
+
+  .card-link:focus-visible::after {
+    outline: 2px solid var(--ink);
+    outline-offset: 3px;
+  }
+
+  .card-slug {
+    margin: 8px 0 0;
+    font-family: var(--mono);
+    font-size: 11px;
+    letter-spacing: 0.03em;
+    color: var(--muted);
+  }
+
+  .card-summary {
+    margin: 14px 0 0;
+    max-width: 46ch;
+    color: var(--body-soft);
+    font-size: 14px;
+    line-height: 1.55;
+  }
+
+  .card-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-top: auto;
+    padding-top: 20px;
+  }
+
+  .chips {
+    display: flex;
+    gap: 5px;
+  }
+
+  .chip {
+    width: 15px;
+    height: 15px;
+    background: var(--c);
+    border: 1px solid rgba(28, 26, 21, 0.18);
+  }
+
+  .card-open {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-family: var(--mono);
+    font-size: 11px;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+    transition: color 140ms ease;
+  }
+
+  .card:hover .card-open { color: var(--ink); }
+
+  .arrow { display: block; }
+
+  .foot {
+    margin-top: 56px;
+    padding-top: 16px;
+    border-top: 1px solid var(--hairline);
+    color: var(--muted);
+    font-size: 13px;
+  }
+
+  .foot p { margin: 0; max-width: 68ch; }
+
+  @media (prefers-reduced-motion: reduce) {
+    * { transition: none !important; }
+  }
+</style>
+</head>
+<body>
+<div class="page">
+  <header class="masthead">
+    <div class="masthead-row">
+      <span class="brand">rpchat</span>
+      <span class="count">9 builds</span>
+    </div>
+    <h1>interface worlds</h1>
+    <p class="lede">Eight alternate looks for the chat app, plus the shipping build. Every world runs the same features and endpoints; only the visual system changes.</p>
+  </header>
+
+  <main>
+    <ul class="grid">
+      <li class="card" style="--accent: #ff5a1f">
+        <h2 class="card-title"><a class="card-link" href="../frontend/index.html">Main build</a></h2>
+        <p class="card-slug">app/frontend</p>
+        <p class="card-summary">The default build, set in metro map typography: flat tiles on near-black with one accent hue carrying every live state.</p>
+        <div class="card-foot">
+          <span class="chips" aria-hidden="true">
+            <span class="chip" style="--c: #131316"></span>
+            <span class="chip" style="--c: #1f2025"></span>
+            <span class="chip" style="--c: #f1eee6"></span>
+            <span class="chip" style="--c: #ff5a1f"></span>
+            <span class="chip" style="--c: #8c8982"></span>
+          </span>
+          <span class="card-open" aria-hidden="true">open
+            <svg class="arrow" width="12" height="12" viewBox="0 0 14 14" fill="none" focusable="false">
+              <path d="M2 7h9M7.5 3.5 11 7l-3.5 3.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </span>
+        </div>
+      </li>
+
+      <li class="card" style="--accent: #b32d17">
+        <h2 class="card-title"><a class="card-link" href="boarding-pass-gate-board/index.html">Boarding pass gate board</a></h2>
+        <p class="card-slug">boarding-pass-gate-board</p>
+        <p class="card-summary">Airport travel ephemera: save slots as a live gate board and the open chat as a perforated boarding pass, with a single vermilion held back for changes and errors.</p>
+        <div class="card-foot">
+          <span class="chips" aria-hidden="true">
+            <span class="chip" style="--c: #f1eee6"></span>
+            <span class="chip" style="--c: #101215"></span>
+            <span class="chip" style="--c: #16181c"></span>
+            <span class="chip" style="--c: #b32d17"></span>
+            <span class="chip" style="--c: #a3a099"></span>
+          </span>
+          <span class="card-open" aria-hidden="true">open
+            <svg class="arrow" width="12" height="12" viewBox="0 0 14 14" fill="none" focusable="false">
+              <path d="M2 7h9M7.5 3.5 11 7l-3.5 3.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </span>
+        </div>
+      </li>
+
+      <li class="card" style="--accent: #8f3220">
+        <h2 class="card-title"><a class="card-link" href="lexicon-shoulder-plate/index.html">Lexicon shoulder plate</a></h2>
+        <p class="card-slug">lexicon-shoulder-plate</p>
+        <p class="card-summary">A 19th-century illustrated lexicon in engraving black on cream, rubric red confined to bordered plates and guide words running across the head of the transcript.</p>
+        <div class="card-foot">
+          <span class="chips" aria-hidden="true">
+            <span class="chip" style="--c: #f2ead8"></span>
+            <span class="chip" style="--c: #ece2cc"></span>
+            <span class="chip" style="--c: #211b12"></span>
+            <span class="chip" style="--c: #8f3220"></span>
+            <span class="chip" style="--c: #3f6a45"></span>
+          </span>
+          <span class="card-open" aria-hidden="true">open
+            <svg class="arrow" width="12" height="12" viewBox="0 0 14 14" fill="none" focusable="false">
+              <path d="M2 7h9M7.5 3.5 11 7l-3.5 3.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </span>
+        </div>
+      </li>
+
+      <li class="card" style="--accent: #b3361f">
+        <h2 class="card-title"><a class="card-link" href="manga-tankobon-interior/index.html">Manga tankobon interior</a></h2>
+        <p class="card-slug">manga-tankobon-interior</p>
+        <p class="card-summary">A printed manga tankobon page: ink and screentone on warm stock, replies lettered into speech balloons, and a hanko seal as the one spot of colour.</p>
+        <div class="card-foot">
+          <span class="chips" aria-hidden="true">
+            <span class="chip" style="--c: #f5f0e2"></span>
+            <span class="chip" style="--c: #fbf8ee"></span>
+            <span class="chip" style="--c: #17140f"></span>
+            <span class="chip" style="--c: #b3361f"></span>
+            <span class="chip" style="--c: #2f6b3c"></span>
+          </span>
+          <span class="card-open" aria-hidden="true">open
+            <svg class="arrow" width="12" height="12" viewBox="0 0 14 14" fill="none" focusable="false">
+              <path d="M2 7h9M7.5 3.5 11 7l-3.5 3.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </span>
+        </div>
+      </li>
+
+      <li class="card" style="--accent: #ff5a1f">
+        <h2 class="card-title"><a class="card-link" href="metro-typographic-tiles/index.html">Metro typographic tiles</a></h2>
+        <p class="card-slug">metro-typographic-tiles</p>
+        <p class="card-summary">A darker cut of the same metro world, on a near-black ground with flat tiles and the orange accent owning every live state.</p>
+        <div class="card-foot">
+          <span class="chips" aria-hidden="true">
+            <span class="chip" style="--c: #0b0b0d"></span>
+            <span class="chip" style="--c: #16161a"></span>
+            <span class="chip" style="--c: #f1eee6"></span>
+            <span class="chip" style="--c: #ff5a1f"></span>
+            <span class="chip" style="--c: #8c8982"></span>
+          </span>
+          <span class="card-open" aria-hidden="true">open
+            <svg class="arrow" width="12" height="12" viewBox="0 0 14 14" fill="none" focusable="false">
+              <path d="M2 7h9M7.5 3.5 11 7l-3.5 3.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </span>
+        </div>
+      </li>
+
+      <li class="card" style="--accent: #b8341c">
+        <h2 class="card-title"><a class="card-link" href="pulp-paperback-press/index.html">Pulp paperback press</a></h2>
+        <p class="card-slug">pulp-paperback-press</p>
+        <p class="card-summary">A 1950s mass-market paperback in cream stock and black ink, where the one spot colour is vermilion and reply stats reprint as an edition block.</p>
+        <div class="card-foot">
+          <span class="chips" aria-hidden="true">
+            <span class="chip" style="--c: #f2e8d0"></span>
+            <span class="chip" style="--c: #eadfc2"></span>
+            <span class="chip" style="--c: #1f1b14"></span>
+            <span class="chip" style="--c: #b8341c"></span>
+            <span class="chip" style="--c: #5f553f"></span>
+          </span>
+          <span class="card-open" aria-hidden="true">open
+            <svg class="arrow" width="12" height="12" viewBox="0 0 14 14" fill="none" focusable="false">
+              <path d="M2 7h9M7.5 3.5 11 7l-3.5 3.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </span>
+        </div>
+      </li>
+
+      <li class="card" style="--accent: #f5a623">
+        <h2 class="card-title"><a class="card-link" href="split-flap-concourse/index.html">Split-flap concourse</a></h2>
+        <p class="card-slug">split-flap-concourse</p>
+        <p class="card-summary">A departures concourse in brushed steel and matte flap cells, where chat history cascades in character by character and an amber lamp marks the streaming reply.</p>
+        <div class="card-foot">
+          <span class="chips" aria-hidden="true">
+            <span class="chip" style="--c: #25292c"></span>
+            <span class="chip" style="--c: #0a0b0c"></span>
+            <span class="chip" style="--c: #f1eee7"></span>
+            <span class="chip" style="--c: #f5a623"></span>
+            <span class="chip" style="--c: #8fbf92"></span>
+          </span>
+          <span class="card-open" aria-hidden="true">open
+            <svg class="arrow" width="12" height="12" viewBox="0 0 14 14" fill="none" focusable="false">
+              <path d="M2 7h9M7.5 3.5 11 7l-3.5 3.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </span>
+        </div>
+      </li>
+
+      <li class="card" style="--accent: #2d5984">
+        <h2 class="card-title"><a class="card-link" href="storyboard-notebook/index.html">Storyboard notebook</a></h2>
+        <p class="card-slug">storyboard-notebook</p>
+        <p class="card-summary">A director's storyboard notebook in drawing paper and graphite, with replies drawn as numbered shot panels and stats kept as camera notes in the margin.</p>
+        <div class="card-foot">
+          <span class="chips" aria-hidden="true">
+            <span class="chip" style="--c: #f1e9d7"></span>
+            <span class="chip" style="--c: #e9e0cb"></span>
+            <span class="chip" style="--c: #24221d"></span>
+            <span class="chip" style="--c: #2d5984"></span>
+            <span class="chip" style="--c: #665f50"></span>
+          </span>
+          <span class="card-open" aria-hidden="true">open
+            <svg class="arrow" width="12" height="12" viewBox="0 0 14 14" fill="none" focusable="false">
+              <path d="M2 7h9M7.5 3.5 11 7l-3.5 3.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </span>
+        </div>
+      </li>
+
+      <li class="card" style="--accent: #8a3223">
+        <h2 class="card-title"><a class="card-link" href="ttrpg-rulebook/index.html">TTRPG rulebook</a></h2>
+        <p class="card-slug">ttrpg-rulebook</p>
+        <p class="card-summary">A fantasy rulebook spread on parchment, with rubricated red rules, marginal notes, and the character roster set as stat blocks.</p>
+        <div class="card-foot">
+          <span class="chips" aria-hidden="true">
+            <span class="chip" style="--c: #f1e7d0"></span>
+            <span class="chip" style="--c: #e7dabe"></span>
+            <span class="chip" style="--c: #2b2116"></span>
+            <span class="chip" style="--c: #8a3223"></span>
+            <span class="chip" style="--c: #8d6f3a"></span>
+          </span>
+          <span class="card-open" aria-hidden="true">open
+            <svg class="arrow" width="12" height="12" viewBox="0 0 14 14" fill="none" focusable="false">
+              <path d="M2 7h9M7.5 3.5 11 7l-3.5 3.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </span>
+        </div>
+      </li>
+    </ul>
+  </main>
+
+  <footer class="foot">
+    <p>Each world is a static frontend with no build step. Serve a directory with rpchat-server, or open it directly for a static look.</p>
+  </footer>
+</div>
+</body>
+</html>
