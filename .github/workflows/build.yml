@@ -1,0 +1,18 @@
+name: build-windows
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build rpchat-server
+        run: cargo build --release -p rpchat-server
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rpchat-server-windows
+          path: target/release/rpchat-server.exe
