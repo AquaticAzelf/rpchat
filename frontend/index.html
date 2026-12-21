@@ -3,8 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#131316">
 <title>rpchat</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2314141f'/%3E%3Ccircle cx='16' cy='16' r='7' fill='none' stroke='%23f2ead9' stroke-width='2'/%3E%3Ccircle cx='16' cy='16' r='2.5' fill='%23ec7a5c'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23131316'/%3E%3Ccircle cx='16' cy='16' r='7' fill='none' stroke='%23f1eee6' stroke-width='2'/%3E%3Ccircle cx='16' cy='16' r='2.5' fill='%23ff5a1f'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -21,7 +22,7 @@
       </div>
       <div class="model-meta">
         <span id="healthDot" class="dot" aria-hidden="true"></span>
-        <span id="modelName" class="model-name">model unavailable</span>
+        <span id="modelName" class="model-name">local model</span>
       </div>
       <div class="context-meter">
         <div class="context-meter-head">
@@ -52,7 +53,7 @@
       </div>
       <ul id="rosterList" class="roster-list"></ul>
       <p id="rosterNote" class="hint" hidden></p>
-      <p class="hint">Pick a card to load it. New, save and delete live in Settings &rsaquo; Character.</p>
+      <p class="hint">Pick a card to load it. New, save and delete are in Settings &rsaquo; Character.</p>
     </section>
 
     <footer class="rail-foot">
@@ -74,7 +75,7 @@
           <span>Import character</span>
         </button>
       </div>
-      <input id="importChatInput" type="file" accept="application/json,.json" hidden>
+      <input id="importChatInput" type="file" accept=".json,.jsonl,application/json" hidden>
       <input id="importCharacterInput" type="file" accept="application/json,.json" hidden>
       <div class="rail-rate">
         <span class="rail-stat-label">Last reply</span>
@@ -117,12 +118,12 @@
             <circle class="scene-accent" cx="196" cy="72" r="4" fill="#ff5a1f"/>
           </svg>
           <h2 class="empty-title">Roleplay chat with your own character</h2>
-          <p class="empty-sub">Open a save slot, pick a face, or write the first line of a new scene</p>
+          <p class="empty-sub">Open a save slot, pick a character, or write the first line of a new scene</p>
           <div class="opener-chips" aria-label="Opening lines">
-            <button type="button" class="chip" data-opener="The rain has stopped, but the harbour lights are still out. Where do we start?">Harbour lights are out — where do we start</button>
-            <button type="button" class="chip" data-opener="You said the last letter was never delivered. Who was it for?">The letter that was never delivered</button>
-            <button type="button" class="chip" data-opener="Keep the lamp lit. Tell me what you found in the back room.">Keep the lamp lit — tell me what you found</button>
-            <button type="button" class="chip" data-opener="It is nearly midnight and the train is late again. What do we do while we wait?">Midnight train, running late again</button>
+            <button type="button" class="chip" data-opener="The rain has stopped, but the harbour lights are still out. Where do we start?">Harbour lights are out</button>
+            <button type="button" class="chip" data-opener="You said the last letter was never delivered. Who was it for?">The letter that never arrived</button>
+            <button type="button" class="chip" data-opener="Keep the lamp lit. Tell me what you found in the back room.">What is in the back room?</button>
+            <button type="button" class="chip" data-opener="It is nearly midnight and the train is late again. What do we do while we wait?">The midnight train</button>
           </div>
         </div>
       </div>
@@ -131,7 +132,7 @@
 
       <form id="composer" class="composer">
         <div class="composer-shortcuts" aria-label="Quick inserts">
-          <button type="button" class="chip chip-small" data-insert="Continue the scene.">Continue</button>
+          <button type="button" class="chip chip-small" data-insert="Continue the scene.">Keep going</button>
           <button type="button" class="chip chip-small" data-insert="(Describe the scene in more detail.)">Describe</button>
           <button type="button" class="chip chip-small" data-insert="Narrator: skip ahead in time.">Skip time</button>
           <button type="button" class="chip chip-small" data-insert="(OOC: give me three options for what I could do next.)">Options</button>
@@ -139,7 +140,7 @@
         <label class="composer-label" for="messageInput">Message</label>
         <textarea id="messageInput" rows="3" placeholder="Write a line to continue"></textarea>
         <div class="composer-actions">
-          <button id="shortcutsBtn" type="button" class="btn btn-secondary btn-keycap" aria-label="Keyboard shortcuts" aria-haspopup="dialog">?</button>
+          <button id="shortcutsBtn" type="button" class="btn btn-secondary btn-keycap" aria-label="Keyboard shortcuts" aria-haspopup="dialog" aria-expanded="false" aria-controls="shortcutsPopover">?</button>
           <button id="stopBtn" type="button" class="btn btn-secondary" disabled>
             <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/></svg>
             <span>Stop</span>
@@ -251,6 +252,16 @@
             <input id="dryBaseRange" type="range" min="1" max="3" step="0.05" value="1.75">
             <input id="dryBaseNumber" class="number-input" type="number" min="1" max="3" step="0.05" value="1.75" aria-label="DRY base value">
           </div>
+          <div class="field">
+            <label class="field-label" for="stopSeqs">Stop sequences, comma separated</label>
+            <input id="stopSeqs" class="text-input" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. &lt;/s&gt;, [END]">
+          </div>
+          <div class="field sampler-row">
+            <label class="field-label" for="seedInput">Seed</label>
+            <span class="sampler-spacer" aria-hidden="true"></span>
+            <span class="hint">0 = random</span>
+            <input id="seedInput" class="number-input wide" type="number" min="0" step="1" value="0">
+          </div>
         </details>
         <p class="hint">Applied to the next message. Named presets live in the Presets tab.</p>
       </div>
@@ -283,7 +294,7 @@
           <input id="charAvatarUrl" class="text-input" type="url" placeholder="https://… (optional image)" autocomplete="off">
         </label>
         <div class="character-helper">
-          <input id="characterSteer" class="text-input" type="text" placeholder="Steer (optional) — e.g. richer lore, colder, lewder, more playful" autocomplete="off" aria-label="Improvement direction" list="steerOptions">
+          <input id="characterSteer" class="text-input" type="text" placeholder="Direction: colder, lewder, more playful…" autocomplete="off" aria-label="Improvement direction" list="steerOptions">
           <datalist id="steerOptions">
             <option value="deeper backstory and lore"></option>
             <option value="richer personality, more contradictions"></option>
@@ -302,7 +313,7 @@
             <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
             <span>Improve</span>
           </button>
-          <span id="characterHelperNote" class="hint" hidden></span>
+          <span id="characterHelperNote" class="hint" role="status" hidden></span>
         </div>
         <div class="character-actions">
           <button id="newCharacterBtn" type="button" class="btn btn-secondary btn-small">
@@ -313,7 +324,7 @@
             <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M17 21v-7a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v7"/><path d="M7 3v4a1 1 0 0 0 1 1h7"/></svg>
             <span>Save</span>
           </button>
-          <button id="deleteCharacterBtn" type="button" class="btn btn-secondary btn-small">
+          <button id="deleteCharacterBtn" type="button" class="btn btn-secondary btn-small btn-danger">
             <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
             <span>Delete</span>
           </button>
@@ -334,7 +345,7 @@
         </label>
         <label class="field">
           <span class="field-label">Who you are in the story</span>
-          <textarea id="youDescription" class="text-input" rows="3" placeholder="Role, look, what you want — short is fine"></textarea>
+          <textarea id="youDescription" class="text-input" rows="3" placeholder="Role, look, what you want. Short is fine"></textarea>
         </label>
         <p class="hint">Sent with every new chat so the character knows who it is talking to. In character fields, <code>{{user}}</code> becomes your name and <code>{{char}}</code> the character's.</p>
       </div>
@@ -358,6 +369,11 @@
     <section id="displayPanel" class="tab-panel" role="tabpanel" aria-labelledby="tabDisplay" tabindex="0" hidden>
       <div class="settings-section">
         <div class="field">
+          <span class="field-label">Model</span>
+          <p id="modelInfoName" class="readout" title="Loading model info…">Checking the server…</p>
+          <p class="hint">The file the server loaded at launch. To switch, restart the server with <code>--model</code>.</p>
+        </div>
+        <div class="field">
           <span class="field-label" id="themeLabel">Theme</span>
           <div class="theme-row" role="radiogroup" aria-labelledby="themeLabel">
             <button type="button" class="theme-swatch" data-accent="orange" role="radio" aria-checked="true" aria-label="Orange"><i style="background:#ff5a1f"></i></button>
@@ -380,7 +396,7 @@
         <div class="field sampler-row">
           <label class="field-label" for="fontSizeRange">Font size</label>
           <input id="fontSizeRange" type="range" min="13" max="19" step="1" value="15">
-          <span id="fontSizeValue" class="number-input wide font-size-value">15</span>
+          <span id="fontSizeValue" class="number-input wide font-size-value" aria-live="polite">15</span>
         </div>
         <label class="check-row">
           <input id="autoScrollToggle" type="checkbox" checked>
@@ -405,7 +421,7 @@
         <div class="field sampler-row">
           <label class="field-label" for="lineHeightRange">Line height</label>
           <input id="lineHeightRange" type="range" min="1.3" max="1.9" step="0.05" value="1.55">
-          <span id="lineHeightValue" class="number-input wide font-size-value">1.55</span>
+          <span id="lineHeightValue" class="number-input wide font-size-value" aria-live="polite">1.55</span>
         </div>
       </div>
     </section>
@@ -424,10 +440,10 @@
     <section id="dataPanel" class="tab-panel" role="tabpanel" aria-labelledby="tabData" tabindex="0" hidden>
       <div class="settings-section">
         <p class="field-label">Chats and characters (saved by the server)</p>
-        <button id="clearChatsBtn" type="button" class="btn btn-secondary btn-small btn-block">Clear all chats</button>
-        <button id="clearCharactersBtn" type="button" class="btn btn-secondary btn-small btn-block">Clear all characters</button>
+        <button id="clearChatsBtn" type="button" class="btn btn-secondary btn-small btn-block btn-danger">Clear all chats</button>
+        <button id="clearCharactersBtn" type="button" class="btn btn-secondary btn-small btn-block btn-danger">Clear all characters</button>
         <p class="field-label">This browser</p>
-        <button id="clearLocalBtn" type="button" class="btn btn-secondary btn-small btn-block">Clear local data (presets, world info, theme, you profile)</button>
+        <button id="clearLocalBtn" type="button" class="btn btn-secondary btn-small btn-block btn-danger">Clear local data (presets, world info, theme, you profile)</button>
         <p class="field-label">App</p>
         <p id="dataNote" class="hint" hidden></p>
         <p class="hint">Nothing is deleted automatically: chats, characters and settings persist until you clear them here.</p>

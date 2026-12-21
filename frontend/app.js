@@ -34,6 +34,8 @@ const bannerSetting = $("bannerSetting");
 const bannerMonogram = $("bannerMonogram");
 const settingsModal = $("settingsModal");
 const settingsBtn = $("settingsBtn");
+const exportJsonBtn = $("exportJsonBtn");
+const exportTxtBtn = $("exportTxtBtn");
 
 const PRESET_KEY = "rpchat.presets.v1";
 const WORLDINFO_KEY = "rpchat.worldinfo.v1";
@@ -79,6 +81,7 @@ let lastCtxUsed = 0;
 let currentCharacterId = null;
 let characters = [];
 let sessionsCache = [];
+let characterBaseline = "";
 
 // Pristine clone of the empty-state hero, captured before anything can
 // clear it, so New chat can restore it exactly.
@@ -188,7 +191,7 @@ function initials(name) {
 }
 
 function needsServerText(what) {
-  return what + " needs an updated server";
+  return what + " needs a newer server version.";
 }
 
 // ------------------------------------------------------------- display prefs
@@ -363,6 +366,9 @@ function scrollTranscript(force) {
 function updateControls() {
   stopBtn.disabled = !streaming;
   sendBtn.disabled = streaming || !messageInput.value.trim();
+  const hasMessages = realMessages().length > 0;
+  exportJsonBtn.disabled = streaming || !hasMessages;
+  exportTxtBtn.disabled = streaming || !hasMessages;
   transcript
     .querySelectorAll(".msg-actions .btn")
     .forEach((b) => {
@@ -405,7 +411,12 @@ function numberValue(id, fallback) {
 
 function readSampler() {
   const maxTokens = parseInt($("maxTokens").value, 10);
-  return {
+  const seed = parseInt($("seedInput").value, 10);
+  const stopSeqs = $("stopSeqs")
+    .value.split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const sampler = {
     temp: numberValue("tempNumber", 0.8),
     top_p: numberValue("topPNumber", 0.95),
     min_p: numberValue("minPNumber", 0.05),
@@ -416,7 +427,11 @@ function readSampler() {
       : 64,
     dry_multiplier: numberValue("dryMultiplierNumber", 0.0),
     dry_base: numberValue("dryBaseNumber", 1.75),
+    stop_seqs: stopSeqs,
   };
+  // Seed 0 means "let the server pick", so it is left out entirely.
+  if (Number.isFinite(seed) && seed > 0) sampler.seed = seed;
+  return sampler;
 }
 
 function setPair(rangeId, numberId, value) {
@@ -438,6 +453,14 @@ function applySampler(s) {
   if (s.repeat_last_n != null) $("repeatLastN").value = String(s.repeat_last_n);
   setPair("dryMultiplierRange", "dryMultiplierNumber", s.dry_multiplier);
   setPair("dryBaseRange", "dryBaseNumber", s.dry_base);
+  // Stop sequences and seed are client-side extras: a server session or an
+  // older preset that lacks them leaves the sticky values alone.
+  if (Array.isArray(s.stop_seqs)) {
+    $("stopSeqs").value = s.stop_seqs.join(", ");
+  }
+  if (s.seed != null && Number.isFinite(Number(s.seed))) {
+    $("seedInput").value = String(s.seed);
+  }
 }
 
 // ------------------------------------------------------------------- health
@@ -464,13 +487,19 @@ function updateContext(stats) {
 }
 
 async function loadHealth() {
+  const modelInfoName = $("modelInfoName");
   try {
     const resp = await fetch("/api/health");
     if (!resp.ok) throw new Error("health " + resp.status);
     const data = await resp.json();
     healthDot.classList.add("ok");
-    modelName.textContent = basename(data.model_path || "model");
+    const file = basename(data.model_path || "model");
+    modelName.textContent = file;
     modelName.title = data.model_path || "";
+    if (modelInfoName) {
+      modelInfoName.textContent = file;
+      modelInfoName.title = data.model_path || "";
+    }
     const ctx =
       data.context_length != null
         ? data.context_length
@@ -485,8 +514,12 @@ async function loadHealth() {
     updateContextMeter();
   } catch (_) {
     healthDot.classList.remove("ok");
-    modelName.textContent = "model unavailable";
+    modelName.textContent = "model unknown";
     modelName.title = "";
+    if (modelInfoName) {
+      modelInfoName.textContent = "Not connected";
+      modelInfoName.title = "Start the server to load a model";
+    }
   }
 }
 
@@ -579,6 +612,7 @@ function applyCharacter(entry) {
   renderRoster();
   loadWorldInfoFor(charName.value.trim());
   renderGreeting();
+  markCharacterClean();
 }
 
 function clearCharacterForm() {
@@ -591,6 +625,23 @@ function clearCharacterForm() {
   renderRoster();
   loadWorldInfoFor("");
   renderGreeting();
+  markCharacterClean();
+}
+
+// A card switch replaces every field, so guard edits that were never saved.
+function characterFormSnapshot() {
+  return ["charName", "charPersona", "charSetting", "charFirstMessage"]
+    .map((id) => $(id).value)
+    .join("\u0000");
+}
+
+function markCharacterClean() {
+  characterBaseline = characterFormSnapshot();
+}
+
+function confirmDiscardCharacter() {
+  if (characterFormSnapshot() === characterBaseline) return true;
+  return confirm("Discard unsaved changes to this character?");
 }
 
 function renderRoster() {
@@ -618,6 +669,7 @@ function renderRoster() {
     text.append(nm, st);
     btn.append(mono, text);
     btn.addEventListener("click", () => {
+      if (!confirmDiscardCharacter()) return;
       hideError();
       applyCharacter(entry);
     });
@@ -637,7 +689,7 @@ async function loadCharacters() {
     rosterNote.textContent = "";
   } catch (_) {
     characters = BUILTIN_ROSTER.slice();
-    rosterNote.textContent = "Needs an updated server — showing starter cards";
+    rosterNote.textContent = "The server has no character list. Showing the starter cards.";
     rosterNote.hidden = false;
   }
   renderRoster();
@@ -647,6 +699,7 @@ async function loadCharacters() {
 }
 
 $("newCharacterBtn").addEventListener("click", () => {
+  if (!confirmDiscardCharacter()) return;
   hideError();
   clearCharacterForm();
   charName.focus();
@@ -654,7 +707,7 @@ $("newCharacterBtn").addEventListener("click", () => {
 
 $("saveCharacterBtn").addEventListener("click", async () => {
   if (!charName.value.trim()) {
-    showError("Give the character a name first");
+    showError("Name the character first.");
     charName.focus();
     return;
   }
@@ -682,6 +735,7 @@ $("saveCharacterBtn").addEventListener("click", async () => {
       await loadCharacters();
     }
     loadWorldInfoFor(charName.value.trim());
+    markCharacterClean();
   } catch (_) {
     showError(needsServerText("Saving characters"));
   }
@@ -689,7 +743,16 @@ $("saveCharacterBtn").addEventListener("click", async () => {
 
 $("deleteCharacterBtn").addEventListener("click", async () => {
   if (!currentCharacterId) {
-    showError("This character is not saved on the server yet");
+    showError("This character isn't saved yet.");
+    return;
+  }
+  if (
+    !confirm(
+      'Delete "' +
+        (charName.value.trim() || "this character") +
+        '"? This cannot be undone.',
+    )
+  ) {
     return;
   }
   hideError();
@@ -766,7 +829,7 @@ $("savePresetBtn").addEventListener("click", () => {
   const nameInput = $("presetName");
   const name = nameInput.value.trim();
   if (!name) {
-    showError("Name the preset first");
+    showError("Give the preset a name first.");
     nameInput.focus();
     return;
   }
@@ -893,7 +956,7 @@ function makeEmptyState() {
   if (emptyClone) return emptyClone.cloneNode(true);
   const p = document.createElement("p");
   p.className = "empty-state";
-  p.textContent = "No messages yet — write the first line below";
+  p.textContent = "No messages yet. Write the first line below";
   return p;
 }
 
@@ -1108,7 +1171,7 @@ async function editUserMessage(root, text) {
   messageInput.value = text;
   updateControls();
   if (!sessionId) {
-    showError("This line is in the message box — send it to continue");
+    showError("This line is in the message box. Send it to continue.");
     messageInput.focus();
     return;
   }
@@ -1129,7 +1192,9 @@ async function editUserMessage(root, text) {
     hideError();
   } catch (_) {
     truncateDomFrom(idx);
-    showError(needsServerText("Editing earlier lines") + " — the line is in the message box");
+    showError(
+      needsServerText("Editing earlier lines") + " The line is in the message box.",
+    );
   }
   messageInput.value = text;
   updateControls();
@@ -1147,13 +1212,21 @@ function truncateDomFrom(idx) {
   renderGreeting();
 }
 
-// Opener chips in the empty state fill the composer.
+// Every chip inserts at the cursor, whether it starts a scene or nudges one.
+function insertIntoComposer(text) {
+  const start = messageInput.selectionStart ?? messageInput.value.length;
+  const end = messageInput.selectionEnd ?? start;
+  messageInput.value =
+    messageInput.value.slice(0, start) + text + messageInput.value.slice(end);
+  messageInput.focus();
+  messageInput.selectionStart = messageInput.selectionEnd = start + text.length;
+  updateControls();
+}
+
 transcript.addEventListener("click", (event) => {
   const chip = event.target.closest ? event.target.closest(".chip") : null;
-  if (!chip) return;
-  messageInput.value = chip.dataset.opener || "";
-  updateControls();
-  messageInput.focus();
+  if (!chip || !chip.dataset.opener) return;
+  insertIntoComposer(chip.dataset.opener);
 });
 
 // ------------------------------------------------------------------- chat
@@ -1195,14 +1268,14 @@ async function streamReply(url, payload, refs) {
       signal: controller.signal,
     });
     if (!resp.ok) {
-      let detail = "Request failed (" + resp.status + ")";
+      let detail = "The server returned " + resp.status + ".";
       try {
         const err = await resp.json();
         if (err && err.error) detail = String(err.error);
       } catch (_) {}
       throw new Error(detail);
     }
-    if (!resp.body) throw new Error("Streaming is not available in this browser");
+    if (!resp.body) throw new Error("This browser can't stream replies. Try a current Chrome, Firefox or Edge.");
 
     const reader = resp.body.getReader();
     const decoder = new TextDecoder();
@@ -1234,23 +1307,25 @@ async function streamReply(url, payload, refs) {
           }
           finished = true;
         } else if (ev.name === "error") {
-          throw new Error(String(ev.data.message || "Generation failed"));
+          throw new Error(String(ev.data.message || "Generation failed."));
         }
       }
       if (finished) break;
     }
     if (!finished) {
-      throw new Error("Stream ended before the reply finished");
+      throw new Error("The stream ended before the reply finished. Try again.");
     }
     return true;
   } catch (err) {
     if (stoppedByUser || (err && err.name === "AbortError")) {
-      showError(
-        "Stopped — the server cancels generation when this tab disconnects",
-      );
+      showError("Stopped. The partial reply stays in the chat.");
       addStatsNote(refs.main, "stream closed");
     } else {
-      showError(err && err.message ? String(err.message) : "Something went wrong");
+      showError(
+        err && err.message
+          ? String(err.message)
+          : "The request failed. Check the server and try again.",
+      );
     }
     return false;
   } finally {
@@ -1319,7 +1394,13 @@ function formatSlotTime(ms) {
   if (date.toDateString() === now.toDateString()) {
     return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   }
-  return date.toLocaleDateString([], { month: "short", day: "numeric" });
+  const sameYear = date.getFullYear() === now.getFullYear();
+  return date.toLocaleDateString(
+    [],
+    sameYear
+      ? { month: "short", day: "numeric" }
+      : { month: "short", day: "numeric", year: "numeric" },
+  );
 }
 
 function renderSessions() {
@@ -1379,7 +1460,7 @@ function renderSessions() {
     const del = makeButton("icon-btn slot-del", ICON_PATHS.x, "", "Delete chat " + (s.name || ""));
     del.addEventListener("click", async (event) => {
       event.stopPropagation();
-      await deleteSession(s.id);
+      await deleteSession(s.id, s.name || "Untitled chat");
     });
 
     li.append(btn, del);
@@ -1397,7 +1478,7 @@ async function loadSessions() {
     sessionsNote.textContent = "";
   } catch (_) {
     sessionsCache = [];
-    sessionsNote.textContent = "Needs an updated server";
+    sessionsNote.textContent = "Could not load chats. Check that the server is running.";
     sessionsNote.hidden = false;
   }
   renderSessions();
@@ -1407,7 +1488,14 @@ function refreshSessions() {
   loadSessions();
 }
 
-async function deleteSession(id) {
+async function deleteSession(id, name) {
+  if (
+    !confirm(
+      'Delete "' + (name || "this chat") + '"? This cannot be undone.',
+    )
+  ) {
+    return;
+  }
   try {
     const resp = await fetch("/api/session/" + encodeURIComponent(id), {
       method: "DELETE",
@@ -1463,6 +1551,12 @@ function resetSessionLocal() {
 }
 
 newChatBtn.addEventListener("click", async () => {
+  if (
+    realMessages().length > 0 &&
+    !confirm("Start a new chat? The current one is cleared from its save slot.")
+  ) {
+    return;
+  }
   if (controller) stopStreaming();
   const sid = sessionId;
   resetSessionLocal();
@@ -1718,20 +1812,23 @@ selectSettingsTab(settingsTabs[0], false);
 
 // --------------------------------------------------------------- shortcuts
 
+const shortcutsBtn = $("shortcutsBtn");
 const shortcutsPopover = $("shortcutsPopover");
 
-function setShortcutsOpen(open) {
+function setShortcutsOpen(open, restoreFocus) {
   shortcutsPopover.hidden = !open;
+  shortcutsBtn.setAttribute("aria-expanded", String(open));
+  if (open) $("shortcutsClose").focus();
+  else if (restoreFocus) shortcutsBtn.focus();
 }
 
 function toggleShortcuts() {
-  setShortcutsOpen(shortcutsPopover.hidden);
+  setShortcutsOpen(shortcutsPopover.hidden, false);
 }
 
-$("shortcutsBtn").addEventListener("click", toggleShortcuts);
+shortcutsBtn.addEventListener("click", toggleShortcuts);
 $("shortcutsClose").addEventListener("click", () => {
-  setShortcutsOpen(false);
-  $("shortcutsBtn").focus();
+  setShortcutsOpen(false, true);
 });
 
 document.addEventListener("keydown", (event) => {
@@ -1739,7 +1836,7 @@ document.addEventListener("keydown", (event) => {
   if (settingsModal.open) return;
   if (event.key === "Escape") {
     if (!shortcutsPopover.hidden) {
-      setShortcutsOpen(false);
+      setShortcutsOpen(false, true);
       return;
     }
     if (streaming) stopStreaming();
@@ -1771,7 +1868,7 @@ loadHealth();
 loadCharacters();
 loadSessions();
 updateControls();
-messageInput.focus();
+messageInput.focus({ preventScroll: true });
 
 // ------------------------------------------------- character AI helper
 function extractJson(text) {
@@ -1865,7 +1962,7 @@ async function generateOnce(prompt, system, maxTokens) {
     }),
   });
   if (res.status === 404 || res.status === 405) {
-    const err = new Error("AI drafting needs an updated server");
+    const err = new Error("AI drafting needs a newer server version.");
     err.needsServer = true;
     throw err;
   }
@@ -1918,7 +2015,7 @@ async function characterHelper(mode) {
   try {
     let card = extractJson(await generateOnce(prompt, system, 384));
     if (!card) {
-      note.textContent = "Draft came back malformed — retrying strictly…";
+      note.textContent = "The draft came back malformed. Retrying with a stricter prompt…";
       card = extractJson(
         await generateOnce(
           prompt + "\nReply with ONLY the JSON object, starting with { and ending with }.",
@@ -1957,12 +2054,12 @@ async function characterHelper(mode) {
     syncBanner();
     renderGreeting();
     renderRoster();
-    note.textContent = "Drafted and refined — review, then Save.";
+    note.textContent = "Drafted and refined. Review it, then Save.";
   } catch (err) {
     note.textContent =
       err && err.needsServer
         ? err.message
-        : "Draft failed: " + (err && err.message ? err.message : err);
+        : "The draft failed: " + (err && err.message ? err.message : err);
   } finally {
     if (gBtn) gBtn.disabled = false;
     syncImproveGate();
@@ -1975,7 +2072,12 @@ $("improveCharacterBtn").addEventListener("click", () => characterHelper("improv
 function syncImproveGate() {
   const btn = $("improveCharacterBtn");
   const steer = $("characterSteer");
-  if (btn && steer) btn.disabled = !steer.value.trim();
+  if (!btn || !steer) return;
+  const hasDirection = !!steer.value.trim();
+  btn.disabled = !hasDirection;
+  btn.title = hasDirection
+    ? "Let the local model sharpen the current fields in that direction"
+    : "Type a direction first: colder, lewder, more playful…";
 }
 $("characterSteer").addEventListener("input", syncImproveGate);
 syncImproveGate();
@@ -2033,14 +2135,7 @@ $("importLorebookInput").addEventListener("change", async (event) => {
 // Quick insert chips above the composer.
 document.querySelectorAll(".composer-shortcuts .chip").forEach((chip) => {
   chip.addEventListener("click", () => {
-    const text = chip.dataset.insert || "";
-    const start = messageInput.selectionStart ?? messageInput.value.length;
-    const end = messageInput.selectionEnd ?? start;
-    messageInput.value =
-      messageInput.value.slice(0, start) + text + messageInput.value.slice(end);
-    messageInput.focus();
-    messageInput.selectionStart = messageInput.selectionEnd = start + text.length;
-    updateControls();
+    insertIntoComposer(chip.dataset.insert || "");
   });
 });
 
@@ -2052,8 +2147,20 @@ function dataNote(text) {
   note.textContent = text;
 }
 
+function showShutdownScreen() {
+  document.body.replaceChildren();
+  const screen = document.createElement("div");
+  screen.className = "shutdown-screen";
+  const title = document.createElement("h1");
+  title.textContent = "Chat closed";
+  const note = document.createElement("p");
+  note.textContent = "The server has shut down. You can close this tab.";
+  screen.append(title, note);
+  document.body.append(screen);
+}
+
 $("clearChatsBtn").addEventListener("click", async () => {
-  if (!confirm("Delete ALL chats? This cannot be undone.")) return;
+  if (!confirm("Delete every chat? This cannot be undone.")) return;
   try {
     const res = await fetch("/api/sessions");
     const data = await res.json();
@@ -2068,7 +2175,7 @@ $("clearChatsBtn").addEventListener("click", async () => {
 });
 
 $("clearCharactersBtn").addEventListener("click", async () => {
-  if (!confirm("Delete ALL saved characters? This cannot be undone.")) return;
+  if (!confirm("Delete every saved character? This cannot be undone.")) return;
   try {
     const res = await fetch("/api/characters");
     const data = await res.json();
@@ -2083,7 +2190,7 @@ $("clearCharactersBtn").addEventListener("click", async () => {
 });
 
 $("clearLocalBtn").addEventListener("click", () => {
-  if (!confirm("Clear this browser's local data (presets, world info, theme, you profile)?")) return;
+  if (!confirm("Clear this browser's local data? Presets, world info, theme and your profile go with it.")) return;
   Object.keys(localStorage)
     .filter((k) => k.startsWith("rpchat."))
     .forEach((k) => localStorage.removeItem(k));
@@ -2092,12 +2199,11 @@ $("clearLocalBtn").addEventListener("click", () => {
 });
 
 $("shutdownTopBtn").addEventListener("click", async () => {
-  if (!confirm("Shut down the app server?")) return;
+  if (!confirm("Shut down the app server? A reply that is still streaming will be lost.")) return;
   try {
     await fetch("/api/shutdown", { method: "POST" });
   } catch (_) {}
-  document.body.innerHTML =
-    '<div style="display:flex;align-items:center;justify-content:center;height:100vh;font-family:system-ui;color:#b8b5ad;background:#131316">The app has shut down. You can close this tab.</div>';
+  showShutdownScreen();
 });
 
 // ------------------------------------------------------------- sticky sampler

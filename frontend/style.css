@@ -25,7 +25,7 @@
   /* Type. */
   --text: #f1eee6;
   --text-2: #b8b5ad;
-  --text-3: #8c8982;
+  --text-3: #94918a;
 
   /* The one accent: it owns every live state. Themes swap it from Display. */
   --accent: #ff5a1f;
@@ -36,7 +36,6 @@
 
   /* Semantic state colours sit on top only when they mean something. */
   --ok: #5fcf93;
-  --warn: #e2b45e;
   --err: #ff7d70;
 
   /* One family carries the whole sign system: DIN-flavoured display,
@@ -183,6 +182,18 @@ body {
   width: 100%;
 }
 
+/* Destructive actions keep the world's tile shape but wear the error hue. */
+.btn-danger {
+  border-color: rgba(255, 125, 112, 0.4);
+  color: var(--err);
+}
+
+.btn-danger:hover:not([disabled]) {
+  background: rgba(255, 125, 112, 0.1);
+  border-color: var(--err);
+  color: var(--err);
+}
+
 .btn-keycap {
   width: 38px;
   padding: 0;
@@ -213,9 +224,7 @@ textarea:focus-visible,
 .session-item.active:focus-visible,
 .session-item.active + .slot-del:focus-visible,
 .roster-item.active:focus-visible,
-[role="tab"][aria-selected="true"]:focus-visible,
-.msg.user .btn:focus-visible,
-.msg.user .icon-btn:focus-visible {
+[role="tab"][aria-selected="true"]:focus-visible {
   outline-color: var(--accent-ink);
 }
 
@@ -283,8 +292,8 @@ textarea:focus-visible,
 }
 
 .brand-sub {
-  font-size: 11px;
-  line-height: 14px;
+  font-size: 11.5px;
+  line-height: 15px;
   color: var(--text-3);
 }
 
@@ -310,8 +319,8 @@ textarea:focus-visible,
 
 .model-name {
   font-family: var(--font-mono);
-  font-size: 10.5px;
-  line-height: 15px;
+  font-size: 11px;
+  line-height: 16px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -333,7 +342,7 @@ textarea:focus-visible,
 
 .context-readout {
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: 11px;
   font-variant-numeric: tabular-nums;
   color: var(--text-2);
   white-space: nowrap;
@@ -342,7 +351,7 @@ textarea:focus-visible,
 .meter {
   height: 4px;
   margin-top: 7px;
-  background: var(--tile-2);
+  background: var(--accent-tint);
   overflow: hidden;
 }
 
@@ -381,7 +390,7 @@ textarea:focus-visible,
 
 .rail-count {
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: 11px;
   font-variant-numeric: tabular-nums;
   color: var(--text-3);
 }
@@ -484,13 +493,14 @@ textarea:focus-visible,
   gap: 7px;
   min-width: 0;
   font-family: var(--font-mono);
-  font-size: 10px;
-  line-height: 13px;
+  font-size: 11px;
+  line-height: 14px;
   color: var(--text-3);
 }
 
 .session-item.active .slot-meta {
-  color: rgba(22, 10, 4, 0.82);
+  color: inherit;
+  opacity: 0.82;
 }
 
 .session-count {
@@ -522,7 +532,7 @@ textarea:focus-visible,
 
 .session-item.active + .slot-del:hover {
   color: var(--accent-ink);
-  background: rgba(22, 10, 4, 0.12);
+  background: rgba(0, 0, 0, 0.12);
   border-color: transparent;
 }
 
@@ -594,7 +604,8 @@ textarea:focus-visible,
 }
 
 .roster-item.active .roster-setting {
-  color: rgba(22, 10, 4, 0.82);
+  color: inherit;
+  opacity: 0.82;
 }
 
 .file-actions {
@@ -615,6 +626,12 @@ textarea:focus-visible,
 
 .file-actions .btn:hover:not([disabled]) {
   color: var(--text);
+}
+
+.file-actions .btn span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .rail-foot {
@@ -650,9 +667,17 @@ textarea:focus-visible,
 
 .hint {
   margin: 0;
-  font-size: 11px;
-  line-height: 15px;
+  font-size: 11.5px;
+  line-height: 16px;
   color: var(--text-3);
+}
+
+code {
+  padding: 1px 4px;
+  border-radius: var(--r);
+  background: var(--tile-2);
+  font-family: var(--font-mono);
+  font-size: 0.92em;
 }
 
 /* --------------------------------------------------------------- monograms */
@@ -744,8 +769,8 @@ textarea:focus-visible,
 .banner-setting {
   margin: 0;
   min-width: 0;
-  font-size: 11.5px;
-  line-height: 16px;
+  font-size: 12px;
+  line-height: 17px;
   color: var(--text-3);
   white-space: nowrap;
   overflow: hidden;
@@ -947,7 +972,7 @@ textarea:focus-visible,
 }
 
 .msg.streaming .msg-plate {
-  border-color: var(--accent);
+  border-color: var(--accent-line);
 }
 
 .msg.streaming .msg-role {
@@ -973,8 +998,8 @@ textarea:focus-visible,
   padding-top: 8px;
   border-top: 1px solid var(--line);
   font-family: var(--font-mono);
-  font-size: 10px;
-  line-height: 14px;
+  font-size: 11px;
+  line-height: 15px;
   font-variant-numeric: tabular-nums;
   color: var(--text-3);
 }
@@ -1068,8 +1093,8 @@ textarea:focus-visible,
 
 .composer-label {
   font-family: var(--font-mono);
-  font-size: 10px;
-  line-height: 13px;
+  font-size: 11px;
+  line-height: 14px;
   letter-spacing: 0.04em;
   color: var(--text-3);
 }
@@ -1157,8 +1182,8 @@ kbd {
   border-bottom-width: 2px;
   background: var(--ground);
   font-family: var(--font-mono);
-  font-size: 10.5px;
-  line-height: 14px;
+  font-size: 11px;
+  line-height: 15px;
   color: var(--text);
 }
 
@@ -1314,6 +1339,23 @@ textarea.text-input {
   color: var(--text-3);
 }
 
+/* Read-only value row (Display -> Model): the dashed edge says not editable. */
+.readout {
+  margin: 0;
+  min-height: 34px;
+  display: flex;
+  align-items: center;
+  padding: 7px 10px;
+  background: var(--ground);
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--r);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 20px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
 .sampler-row {
   flex-direction: row;
   align-items: center;
@@ -1340,6 +1382,7 @@ textarea.text-input {
   border: 1px solid var(--line);
   border-radius: var(--r);
   color: var(--text);
+  caret-color: var(--accent);
   font-family: var(--font-mono);
   font-size: 12px;
   line-height: 20px;
@@ -1359,6 +1402,20 @@ textarea.text-input {
 
 .sampler-spacer {
   flex: 1;
+}
+
+.sampler-advanced > summary {
+  cursor: pointer;
+  user-select: none;
+  margin-bottom: 12px;
+}
+
+.sampler-advanced > summary:hover {
+  color: var(--text);
+}
+
+.sampler-advanced .field + .field {
+  margin-top: 12px;
 }
 
 .check-row {
@@ -1443,7 +1500,7 @@ textarea.text-input {
 .preset-values {
   flex: none;
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: 11px;
   font-variant-numeric: tabular-nums;
   color: var(--text-3);
 }
@@ -1715,14 +1772,13 @@ body.density-compact .empty-scene {
 
 .theme-swatch i { width: 16px; height: 16px; border-radius: 2px; display: block; }
 
-.theme-swatch[aria-checked="true"] { border-color: var(--text); outline: 2px solid var(--accent); outline-offset: 1px; }
+.theme-swatch:hover { border-color: var(--text-3); }
+
+.theme-swatch[aria-checked="true"] { border-color: transparent; outline: 2px solid var(--accent); outline-offset: 2px; }
 
 .theme-swatch:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 /* --------------------------------------- display options (Display tab) */
-
-body.hide-stats .stats,
-body.hide-stats .reply-stats { display: none; }
 
 body.reduce-motion *,
 body.reduce-motion *::before,
@@ -1752,7 +1808,6 @@ body.reduce-motion *::after {
 
 /* --------------------------------- character extras, avatar, quick inserts */
 
-.banner-mono img,
 .monogram img {
   width: 100%;
   height: 100%;
@@ -1782,4 +1837,55 @@ body.reduce-motion *::after {
 
 body.hide-stats .msg-stats {
   display: none;
+}
+
+/* ------------------------------------------------------- touch targets */
+
+@media (pointer: coarse) {
+  .icon-btn,
+  .slot-del {
+    width: 36px;
+    height: 36px;
+  }
+
+  .chip {
+    min-height: 36px;
+  }
+
+  .theme-swatch {
+    width: 40px;
+    height: 40px;
+  }
+
+  .check-row input {
+    width: 18px;
+    height: 18px;
+  }
+}
+
+/* ------------------------------------------------------- shutdown screen */
+
+.shutdown-screen {
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 24px;
+  text-align: center;
+}
+
+.shutdown-screen h1 {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: clamp(2rem, 5vw, 3rem);
+  font-weight: 300;
+  letter-spacing: -0.03em;
+  text-transform: lowercase;
+}
+
+.shutdown-screen p {
+  margin: 0;
+  color: var(--text-2);
 }
