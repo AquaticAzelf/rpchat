@@ -4115,7 +4115,7 @@ mod tests {
         ));
         let (mut state, dir) = test_state("generate-happy");
         state.engine = Some(engine);
-        let app = build_router(state, dir.join("frontend"));
+        let app = build_router(state, Some(dir.join("frontend")));
         let (status, v) = send(
             &app,
             "POST",
