@@ -18,6 +18,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio-stream = "0.1"
 futures-util = "0.3"
+# Compiles the UI into the binary so a release is a single exe.
+include_dir = "0.7"
 
 [dev-dependencies]
 # `ServiceExt::oneshot` for in-process router tests (no socket, no model).

@@ -2,10 +2,15 @@
 setlocal enabledelayedexpansion
 cd /d "%~dp0"
 
-if not exist ".portable-target\release\rpchat-server.exe" (
-  echo rpchat-server.exe not found. Build it first:
-  echo   . .\scripts\env.ps1
-  echo   cargo build --release --manifest-path app\Cargo.toml -p rpchat-server --features vulkan
+rem Prefer an exe shipped next to this script (release zip), then local builds.
+set "EXE="
+if exist "rpchat-server.exe" set "EXE=rpchat-server.exe"
+if not defined EXE if exist "target\release\rpchat-server.exe" set "EXE=target\release\rpchat-server.exe"
+if not defined EXE if exist ".portable-target\release\rpchat-server.exe" set "EXE=.portable-target\release\rpchat-server.exe"
+if not defined EXE (
+  echo rpchat-server.exe not found next to this script.
+  echo Grab a release from https://github.com/AquaticAzelf/rpchat/releases
+  echo or build it: cargo build --release -p rpchat-server
   pause
   exit /b 1
 )
@@ -19,13 +24,14 @@ if not defined MODEL (
 )
 if not defined MODEL (
   echo No GGUF model found. Pass one: rpchat.bat path\to\model.gguf
-  echo or drop a .gguf into models\.
+  echo or drop a .gguf into models\. Models live on Hugging Face,
+  echo for example a roleplay tune of Qwen or Llama.
   pause
   exit /b 1
 )
 
 echo Using model: %MODEL%
-start "rpchat server" /min ".portable-target\release\rpchat-server.exe" --model "%MODEL%" --port 8787 --ctx 12288 --gpu-layers 99 --data-dir app-data --flash-attn on --kv-type q8_0
+start "rpchat server" /min %EXE% --model "%MODEL%" --port 8787 --ctx 12288 --data-dir app-data
 
 rem Wait until the server answers (model load can take a while), then open.
 set /a tries=0
@@ -33,7 +39,7 @@ set /a tries=0
 powershell -NoProfile -Command "try { (Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8787/api/health -TimeoutSec 2) | Out-Null; exit 0 } catch { exit 1 }"
 if errorlevel 1 (
   set /a tries+=1
-  if !tries! geq 60 (
+  if !tries! geq 90 (
     echo Server did not answer in time. Check the minimized window for errors.
     pause
     exit /b 1

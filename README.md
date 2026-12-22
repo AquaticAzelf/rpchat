@@ -26,6 +26,14 @@ No accounts, no cloud, no telemetry. One small server binary, one static web UI,
 
 ## Quick start
 
+### From a release (no build)
+
+1. Download `rpchat-windows.zip` from the [latest release](https://github.com/AquaticAzelf/rpchat/releases) and unzip it anywhere.
+2. Put a GGUF model in `models\` (any llama.cpp-compatible file, e.g. from Hugging Face).
+3. Double-click `rpchat.bat` - it finds the model, starts the server and opens the browser.
+
+### From source
+
 1. Build:
 
    ```

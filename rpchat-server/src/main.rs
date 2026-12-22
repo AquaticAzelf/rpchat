@@ -124,7 +124,8 @@
 //!
 //! Frontend dir resolution: `--frontend DIR` if given (must contain
 //! `index.html`); otherwise the first existing cwd/exe-relative candidate
-//! (see [`frontend_candidates`]). No embedded fallback page.
+//! (see [`frontend_candidates`]); when nothing is found the UI embedded in
+//! the binary is served (single-exe releases).
 //!
 //! Session ids: `{unix_nanos:x}-{pid}-{counter}` (see [`make_session_id`]),
 //! no `uuid` crate. Character *and* session ids supplied by clients must be
@@ -156,6 +157,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc::{channel, Sender};
 use tokio::sync::Mutex as TokioMutex;
 use tokio_stream::wrappers::ReceiverStream;
+use include_dir::{include_dir, Dir};
 use tower_http::services::ServeDir;
 
 type Sessions = Arc<Mutex<HashMap<String, SessionEntry>>>;
@@ -470,30 +472,60 @@ fn frontend_candidates(explicit: Option<&Path>, cwd: &Path, exe_dir: &Path) -> V
     out
 }
 
-fn resolve_frontend(explicit: Option<&Path>, cwd: &Path, exe_dir: &Path) -> Result<PathBuf, String> {
+fn resolve_frontend(explicit: Option<&Path>, cwd: &Path, exe_dir: &Path) -> Result<Option<PathBuf>, String> {
     // An explicit --frontend is authoritative: use it or fail clearly
     // rather than silently serving a different directory.
     if let Some(p) = explicit {
         if p.join("index.html").is_file() {
-            return Ok(p.to_path_buf());
+            return Ok(Some(p.to_path_buf()));
         }
         return Err(format!(
             "frontend not found at --frontend path {} (no index.html there)",
             p.display()
         ));
     }
-    let candidates = frontend_candidates(None, cwd, exe_dir);
-    for c in &candidates {
+    for c in frontend_candidates(None, cwd, exe_dir) {
         if c.join("index.html").is_file() {
-            return Ok(c.clone());
+            return Ok(Some(c));
         }
     }
-    let tried = candidates
-        .iter()
-        .map(|p| p.display().to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-    Err(format!("frontend not found (no index.html); tried: {tried}"))
+    // Nothing on disk: the embedded copy serves the UI.
+    Ok(None)
+}
+
+/// The UI compiled into the binary, so a release is a single exe with no
+/// frontend folder to ship next to it. A `--frontend` dir (or one found by
+/// the dev search above) still overrides it at runtime.
+static EMBEDDED_FRONTEND: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/../frontend");
+
+fn mime_for(path: &str) -> &'static str {
+    match path.rsplit('.').next().unwrap_or("") {
+        "html" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" => "text/javascript; charset=utf-8",
+        "json" => "application/json",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "ico" => "image/x-icon",
+        "woff2" => "font/woff2",
+        "md" | "txt" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Serves the embedded UI: `/` maps to index.html, anything unknown is 404.
+async fn embedded_static(uri: axum::http::Uri) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let path = uri.path().trim_start_matches('/');
+    let path = if path.is_empty() { "index.html" } else { path };
+    match EMBEDDED_FRONTEND.get_file(path) {
+        Some(file) => (
+            [(axum::http::header::CONTENT_TYPE, mime_for(path))],
+            file.contents(),
+        )
+            .into_response(),
+        None => (axum::http::StatusCode::NOT_FOUND, "not found").into_response(),
+    }
 }
 
 // ------------------------------------------------------------- wire types
@@ -2491,7 +2523,7 @@ async fn shutdown(
 /// Build the HTTP router: the API routes plus the static frontend
 /// fallback. Extracted so tests can drive it with `tower::ServiceExt::
 /// oneshot` (no socket needed).
-fn build_router(state: AppState, frontend_dir: PathBuf) -> Router {
+fn build_router(state: AppState, frontend_dir: Option<PathBuf>) -> Router {
     let app = Router::new()
         .route("/api/health", get(health))
         .route("/api/characters", get(list_characters).post(upsert_character))
@@ -2509,8 +2541,13 @@ fn build_router(state: AppState, frontend_dir: PathBuf) -> Router {
         .route("/api/chat/truncate", post(truncate_chat))
         .route("/api/reset", post(reset_session))
         .route("/api/generate", post(generate))
-        .route("/api/shutdown", post(shutdown))
-        .fallback_service(ServeDir::new(frontend_dir).append_index_html_on_directories(true));
+        .route("/api/shutdown", post(shutdown));
+    let app = match frontend_dir {
+        Some(dir) => {
+            app.fallback_service(ServeDir::new(dir).append_index_html_on_directories(true))
+        }
+        None => app.fallback(embedded_static),
+    };
     let app = if state.allow_remote {
         app
     } else {
@@ -2651,7 +2688,10 @@ anyone who can reach this port can read and modify your sessions",
         "rpchat-server listening on http://{addr} (model {}, ctx {}, frontend {}, data-dir {})",
         model_path.display(),
         cfg.ctx,
-        frontend_dir.display(),
+        match &frontend_dir {
+            Some(p) => p.display().to_string(),
+            None => "embedded".to_string(),
+        },
         cfg.data_dir.display()
     );
 
@@ -2748,7 +2788,7 @@ mod tests {
 
     fn test_router(tag: &str) -> (Router, PathBuf) {
         let (state, dir) = test_state(tag);
-        let router = build_router(state, dir.join("frontend"));
+        let router = build_router(state, Some(dir.join("frontend")));
         (router, dir)
     }
 
@@ -3313,6 +3353,14 @@ mod tests {
         let v = serde_json::to_value(&stored).unwrap();
         let back: StoredSession = serde_json::from_value(v).unwrap();
         assert_eq!(back.sampler, wire);
+    }
+
+    #[tokio::test]
+    async fn embedded_frontend_serves_index_and_404s() {
+        let resp = embedded_static(axum::http::Uri::from_static("/")).await;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let resp = embedded_static(axum::http::Uri::from_static("/no-such-asset.js")).await;
+        assert_eq!(resp.status(), axum::http::StatusCode::NOT_FOUND);
     }
 
     #[test]
@@ -3894,7 +3942,7 @@ mod tests {
         // --allow-remote disables the guard (operator opted in).
         let (mut state, dir2) = test_state("host-guard-remote");
         state.allow_remote = true;
-        let app = build_router(state, dir2.join("frontend"));
+        let app = build_router(state, Some(dir2.join("frontend")));
         assert_eq!(
             send_host(&app, "/api/health", "evil.example:8787").await,
             StatusCode::OK

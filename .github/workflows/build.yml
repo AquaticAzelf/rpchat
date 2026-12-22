@@ -12,6 +12,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build rpchat-server
         run: cargo build --release -p rpchat-server
+      - name: Test
+        run: cargo test --release
       - uses: actions/upload-artifact@v4
         with:
           name: rpchat-server-windows
