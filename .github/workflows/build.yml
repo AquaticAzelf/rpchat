@@ -25,12 +25,17 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Vulkan SDK
         run: choco install vulkan-sdk -y --no-progress
+      # MSVC dev environment so Ninja can find cl.exe.
+      - uses: ilammy/msvc-dev-cmd@v1
       - name: Build rpchat-server (Vulkan)
         shell: pwsh
         run: |
           $sdk = (Get-ChildItem C:\VulkanSDK -Directory | Sort-Object Name | Select-Object -Last 1).FullName
           $env:VULKAN_SDK = $sdk
           $env:PATH = "$sdk\Bin;$env:PATH"
+          # Ninja serializes the vulkan-shaders-gen ExternalProject; the VS
+          # generator runs its install step before configure (upstream race).
+          $env:CMAKE_GENERATOR = "Ninja"
           cargo build --release -p rpchat-server --features vulkan
       - uses: actions/upload-artifact@v4
         with:

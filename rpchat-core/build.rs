@@ -35,60 +35,68 @@ fn main() {
     // final link fails with undefined ggml_vulkan_* symbols. Cargo sets
     // CARGO_FEATURE_VULKAN for this crate's build script when enabled.
     let vulkan = std::env::var_os("CARGO_FEATURE_VULKAN").is_some();
-    let mut archives: Vec<&str> = vec!["ggml.a", "ggml-base.a", "ggml-cpu.a"];
-    if vulkan {
-        archives.push("ggml-vulkan.a");
-    }
-    let lib_dirs = candidate_lib_dirs();
-    for lib_dir in &lib_dirs {
-        wait_for_archives(lib_dir, vulkan);
-    }
-    let mut found_ggml = false;
-    let mut found_vulkan = false;
-    let mut found_httplib = false;
-    for lib_dir in &lib_dirs {
-        if !lib_dir.join("ggml.a").is_file() {
-            continue;
-        }
-        for archive in &archives {
-            copy_lib_prefixed(lib_dir, archive);
-        }
-        found_ggml = true;
-        if vulkan {
-            found_vulkan = lib_dir.join("libggml-vulkan.a").is_file();
-        }
-        if copy_httplib(lib_dir) {
-            found_httplib = true;
-        }
-    }
-
-    if !found_ggml {
-        println!("cargo:warning=rpchat-core build.rs: ggml.a not found in {lib_dirs:?}; \
-                  final link will likely fail with undefined ggml symbols");
-    }
-    if vulkan && !found_vulkan {
-        println!("cargo:warning=rpchat-core build.rs: vulkan feature on but \
-                  libggml-vulkan.a not found in {lib_dirs:?}; final link will \
-                  likely fail with undefined ggml_vulkan symbols (check \
-                  VULKAN_SDK / portable SDK extract via scripts/env.ps1)");
-    }
-    if found_ggml {
-        // Dependents before dependencies for traditional static linking.
-        let libs: &[&str] = if found_vulkan {
-            &["ggml-vulkan", "ggml", "ggml-cpu", "ggml-base"]
-        } else {
-            &["ggml", "ggml-cpu", "ggml-base"]
-        };
-        for lib in libs {
-            println!("cargo:rustc-link-lib=static={lib}");
-        }
-    }
-    if found_httplib {
-        println!("cargo:rustc-link-lib=static=cpp-httplib");
-    }
-
+    // Everything below is a windows-gnu (MinGW) workaround: MSVC builds get
+    // their link directives from llama-cpp-sys-2 itself and the archives are
+    // .lib files the sys crate links by name, so skip the whole dance (the
+    // bounded wait would otherwise stall every MSVC CI build for 5 minutes
+    // per lib dir waiting for a ggml.a that never appears).
     let target = std::env::var("TARGET").unwrap_or_default();
-    if target.contains("windows-gnu") {
+    let mingw = target.contains("windows-gnu");
+    if mingw {
+        let mut archives: Vec<&str> = vec!["ggml.a", "ggml-base.a", "ggml-cpu.a"];
+        if vulkan {
+            archives.push("ggml-vulkan.a");
+        }
+        let lib_dirs = candidate_lib_dirs();
+        for lib_dir in &lib_dirs {
+            wait_for_archives(lib_dir, vulkan);
+        }
+        let mut found_ggml = false;
+        let mut found_vulkan = false;
+        let mut found_httplib = false;
+        for lib_dir in &lib_dirs {
+            if !lib_dir.join("ggml.a").is_file() {
+                continue;
+            }
+            for archive in &archives {
+                copy_lib_prefixed(lib_dir, archive);
+            }
+            found_ggml = true;
+            if vulkan {
+                found_vulkan = lib_dir.join("libggml-vulkan.a").is_file();
+            }
+            if copy_httplib(lib_dir) {
+                found_httplib = true;
+            }
+        }
+
+        if !found_ggml {
+            println!("cargo:warning=rpchat-core build.rs: ggml.a not found in {lib_dirs:?}; \
+                      final link will likely fail with undefined ggml symbols");
+        }
+        if vulkan && !found_vulkan {
+            println!("cargo:warning=rpchat-core build.rs: vulkan feature on but \
+                      libggml-vulkan.a not found in {lib_dirs:?}; final link will \
+                      likely fail with undefined ggml_vulkan symbols (check \
+                      VULKAN_SDK / portable SDK extract via scripts/env.ps1)");
+        }
+        if found_ggml {
+            // Dependents before dependencies for traditional static linking.
+            let libs: &[&str] = if found_vulkan {
+                &["ggml-vulkan", "ggml", "ggml-cpu", "ggml-base"]
+            } else {
+                &["ggml", "ggml-cpu", "ggml-base"]
+            };
+            for lib in libs {
+                println!("cargo:rustc-link-lib=static={lib}");
+            }
+        }
+        if found_httplib {
+            println!("cargo:rustc-link-lib=static=cpp-httplib");
+        }
+    }
+
+    if mingw {
         if let Some(dir) = compiler_lib_dir_for("libc++.a") {
             println!("cargo:rustc-link-search=native={}", dir.display());
         }
