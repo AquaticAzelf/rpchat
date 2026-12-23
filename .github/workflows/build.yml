@@ -18,3 +18,21 @@ jobs:
         with:
           name: rpchat-server-windows
           path: target/release/rpchat-server.exe
+
+  vulkan:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Vulkan SDK
+        run: choco install vulkan-sdk -y --no-progress
+      - name: Build rpchat-server (Vulkan)
+        shell: pwsh
+        run: |
+          $sdk = (Get-ChildItem C:\VulkanSDK -Directory | Sort-Object Name | Select-Object -Last 1).FullName
+          $env:VULKAN_SDK = $sdk
+          $env:PATH = "$sdk\Bin;$env:PATH"
+          cargo build --release -p rpchat-server --features vulkan
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rpchat-server-windows-vulkan
+          path: target/release/rpchat-server.exe
