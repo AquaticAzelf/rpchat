@@ -31,7 +31,13 @@ if not defined MODEL (
 )
 
 echo Using model: %MODEL%
-start "rpchat server" /min %EXE% --model "%MODEL%" --port 8787 --ctx 12288 --data-dir app-data
+rem GPU acceleration: the tuned config (--gpu-layers 99 --flash-attn on) only
+rem applies to a Vulkan build; detect it by the backend's symbols in the exe.
+rem A CPU-only build ignores --gpu-layers and is faster without flash-attn,
+rem so it keeps the plain defaults.
+set "GPU_ARGS="
+findstr /m /c:"ggml_vulkan" "%EXE%" >nul 2>&1 && set "GPU_ARGS=--gpu-layers 99 --flash-attn on"
+start "rpchat server" /min %EXE% --model "%MODEL%" --port 8787 --ctx 12288 %GPU_ARGS% --data-dir app-data
 
 rem Wait until the server answers (model load can take a while), then open.
 set /a tries=0
